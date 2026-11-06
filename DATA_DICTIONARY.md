@@ -62,12 +62,13 @@ These files provide taxonomy, historical context, and rules for LLM categorizati
 
 ### 2.2 Historical Register (`Jenn Mike Finance Tracker - Mike Transaction Register.csv`)
 * **Format**: CSV
-* **Description**: Past categorized transactions. Used for few-shot prompting and personal item profile building.
+* **Description**: Past categorized transactions. Used for deduplicated, deterministically seeded (`seed=42`) few-shot prompting and personal item profile building (bounded by `max_register_date`).
 * **Key Columns**:
   * `Date`: Date of the transaction.
-  * `Transaction Details`: Merchant name or item description.
+  * `Transaction Details`: Merchant name or expanded item description.
   * `Category`: Assigned category.
   * `Amount`: Transaction amount.
+  * `Note`: Optional vendor/context note (e.g., `"Amazon"` for expanded Amazon product rows).
 
 ### 2.3 Amazon Orders (`Order History.csv`)
 * **Format**: CSV

@@ -264,11 +264,18 @@ def normalize_merchant_name(name: str) -> str:
         return ""
     
     name = name.strip().upper()
-    # Remove Amazon order hashes (e.g. *7U9I78QL3)
-    name = re.sub(r'\*[A-Z0-9]{8,15}\b', '', name)
-    # Remove #1234 style IDs
-    name = re.sub(r'\#[0-9]{3,8}\b', '', name)
-    # Remove multiple spaces
+    # Strip execution date suffixes: e.g. "(EXECUTED AT 2026-07-23)"
+    name = re.sub(r'\(EXECUTED AT \d{4}-\d{2}-\d{2}\)', '', name)
+    # Strip eBay order IDs: e.g. "eBay O*20-14037-34102"
+    name = re.sub(r'\bO\*\d{2}-\d{5}-\d{5}\b', '', name)
+    # Strip Amazon/merchant order hashes: e.g. "*7U9I78QL3"
+    name = re.sub(r'\*[A-Z0-9]{6,15}\b', '', name)
+    # Strip # store IDs with optional spaces, 1-8 alphanumeric chars, and optional register codes like Q04
+    name = re.sub(r'#\s*[A-Z0-9]{1,8}(?:\s+Q\d{2})?\b', '', name)
+    name = name.strip()
+    # Strip trailing store numbers (3-8 digits at end, optionally prefixed with F, W, or T-, and optional Q\d{2})
+    name = re.sub(r'\s+(?:F|W|T-)?\d{3,8}(?:\s+Q\d{2})?$', '', name)
+    # Collapse multiple whitespace characters into a single space
     name = re.sub(r'\s+', ' ', name).strip()
     return name
 
@@ -282,6 +289,19 @@ def load_merchant_cache(reference_dir: str) -> dict:
         except Exception as e:
             logger.warning(f"Error reading cache: {e}")
     return {}
+
+
+def load_allowed_categories(reference_dir: str) -> list[str]:
+    categories = []
+    cat_path = os.path.join(reference_dir, 'Jenn Mike Finance Tracker - Categories.csv')
+    if os.path.exists(cat_path):
+        try:
+            cat_df = pl.read_csv(cat_path, has_header=False, skip_rows=1)
+            categories = cat_df.select(pl.nth(2)).drop_nulls().to_series().unique().to_list()
+            categories = [c for c in categories if c.strip()]
+        except Exception as e:
+            logger.warning(f"Error reading categories from {cat_path}: {e}")
+    return categories
 
 
 def call_gemini_categorization(unique_merchants, reference_dir, personal_items_profile=None, personal_keywords=None, exclusion_keywords=None, category_hints=None):
@@ -314,12 +334,7 @@ def call_gemini_categorization(unique_merchants, reference_dir, personal_items_p
         return result_mapping
     
     # 1. Read Allowed Categories
-    categories = []
-    cat_path = os.path.join(reference_dir, 'Jenn Mike Finance Tracker - Categories.csv')
-    if os.path.exists(cat_path):
-        cat_df = pl.read_csv(cat_path, has_header=False, skip_rows=1)
-        categories = cat_df.select(pl.nth(2)).drop_nulls().to_series().unique().to_list()
-        categories = [c for c in categories if c.strip()]
+    categories = load_allowed_categories(reference_dir)
         
     # 2. Read Historical Register Context
     history_context = []
@@ -328,12 +343,16 @@ def call_gemini_categorization(unique_merchants, reference_dir, personal_items_p
         try:
             reg_df = pl.read_csv(reg_path, ignore_errors=True)
             if len(reg_df) > 0 and 'Transaction Details' in reg_df.columns and 'Category' in reg_df.columns:
-                sampled = reg_df.sample(min(100, len(reg_df)))
-                for row in sampled.iter_rows(named=True):
-                    merchant = row.get('Transaction Details')
-                    cat = row.get('Category')
-                    if merchant and cat:
-                        history_context.append({"merchant": merchant, "category": cat})
+                deduped_reg = reg_df.select(['Transaction Details', 'Category']).drop_nulls().unique(
+                    subset=['Transaction Details', 'Category'], maintain_order=True
+                )
+                if len(deduped_reg) > 0:
+                    sampled = deduped_reg.sample(min(100, len(deduped_reg)), seed=42)
+                    for row in sampled.iter_rows(named=True):
+                        merchant = row.get('Transaction Details')
+                        cat = row.get('Category')
+                        if merchant and cat:
+                            history_context.append({"merchant": merchant, "category": cat})
         except Exception as e:
             logger.warning(f"Error reading register: {e}")
             pass
@@ -362,7 +381,7 @@ def call_gemini_categorization(unique_merchants, reference_dir, personal_items_p
         - category (string): Must be one of the Allowed Categories. Prioritize the User Semantic Concepts below to determine this category.
         - categorization_explanation (string): A brief explanation (10 words or less) of why you chose this category.
         - flag (string): If the category was difficult to determine, provide a brief 3 to 5 word explanation. Otherwise, leave blank "".
-        - suggested_filter (string): "Yes" if the transaction appears to be an internal transfer, credit card payment, ATM withdrawal, or declined/pending transaction. ALSO set to "Yes" if the transaction closely matches an item in the Personal Items Profile below or semantically relates to any of the concepts or categories listed in the Personal Filtering Keywords below (e.g. if the keyword is "Art supplies", flag any transaction purchasing art supplies). If the transaction semantically relates to any of the Personal Filtering Exclusions, then DO NOT set suggested_filter to "Yes" based on the Personal Items Profile or Personal Filtering Keywords. Otherwise, "No".
+        - suggested_filter (string): "Yes" if the transaction appears to be an internal transfer, credit card payment, ATM withdrawal, or declined/pending transaction. ALSO set to "Yes" if the transaction closely matches an item in the Personal Items Profile below or semantically relates to any of the concepts or categories listed in the Personal Filtering Keywords below (e.g. if the keyword is "Art supplies", flag any transaction purchasing art supplies). If the transaction semantically relates to any of the Personal Filtering Exclusions, then DO NOT set suggested_filter to "Yes" based on the Personal Items Profile or Personal Filtering Keywords. Do NOT set suggested_filter to 'Yes' for external income such as payroll deposits, salary/paychecks, interest income, or bank promotional bonuses—those must have suggested_filter set to 'No'. Otherwise, "No".
         - filter_reason (string): If suggested_filter is "Yes", state why (e.g. "Credit Card Payment", "Likely Personal Item"). Otherwise, blank "".
         
         User Semantic Concepts (Category Hints - PRIORITIZE THESE):
@@ -402,24 +421,29 @@ def call_gemini_categorization(unique_merchants, reference_dir, personal_items_p
                         resp_text = re.sub(r'^```(?:json)?\s*', '', resp_text)
                         resp_text = re.sub(r'\s*```$', '', resp_text)
                     parsed = json.loads(resp_text)
-                    new_mappings = {}
+                    raw_mappings = {}
                     if isinstance(parsed, dict):
                         if "merchants" in parsed and isinstance(parsed["merchants"], dict):
-                            new_mappings = parsed["merchants"]
+                            raw_mappings = parsed["merchants"]
                         elif "merchants" in parsed and isinstance(parsed["merchants"], list):
                             for item in parsed["merchants"]:
                                 if isinstance(item, dict):
                                     m_name = item.get("merchant") or item.get("merchant_name") or item.get("name")
                                     if m_name:
-                                        new_mappings[m_name] = item
+                                        raw_mappings[m_name] = item
                         else:
-                            new_mappings = parsed
+                            raw_mappings = parsed
                     elif isinstance(parsed, list):
                         for item in parsed:
                             if isinstance(item, dict):
                                 m_name = item.get("merchant") or item.get("merchant_name") or item.get("name")
                                 if m_name:
-                                    new_mappings[m_name] = item
+                                    raw_mappings[m_name] = item
+                    
+                    new_mappings = {
+                        k: v for k, v in raw_mappings.items()
+                        if isinstance(v, dict) and "category" in v
+                    }
                     
                     merchant_cache.update(new_mappings)
                     try:
@@ -549,7 +573,7 @@ def format_output(df, mapping):
     return df.select(expected_columns)
 
 
-def validate_pipeline(raw_df: pl.DataFrame, post_expansion_df: pl.DataFrame, final_df: pl.DataFrame):
+def validate_pipeline(raw_df: pl.DataFrame, post_expansion_df: pl.DataFrame, final_df: pl.DataFrame, allowed_categories: list[str] = None):
     is_valid = True
     messages = []
     
@@ -572,6 +596,14 @@ def validate_pipeline(raw_df: pl.DataFrame, post_expansion_df: pl.DataFrame, fin
     uncategorized = final_df.filter(pl.col("Category") == "UNCATEGORIZED")
     if len(uncategorized) > 0:
         messages.append(f"[FLAG] {len(uncategorized)} transactions are missing LLM categorization (defaulted to UNCATEGORIZED).")
+    
+    if allowed_categories:
+        valid_set = set(allowed_categories) | {"UNCATEGORIZED"}
+        invalid_rows = final_df.filter(~pl.col("Category").fill_null("").is_in(valid_set))
+        if len(invalid_rows) > 0:
+            invalid_cats = sorted(invalid_rows["Category"].fill_null("").unique().to_list())
+            messages.append(f"[FLAG] {len(invalid_rows)} transactions have invalid categories not in allowed list: {invalid_cats}")
+            is_valid = False
     
     if post_count != final_count:
         messages.append(f"[FLAG] Row count mismatch! Expected {post_count} rows (post-expansion), but got {final_count} rows.")

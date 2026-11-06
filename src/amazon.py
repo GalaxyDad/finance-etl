@@ -68,7 +68,10 @@ class AmazonProcessor:
                     pl.col("Amount").str.replace_all(r'[\$,]', '').cast(pl.Float64, strict=False)
                 ).drop_nulls(subset=["Date", "Amount"])
                 
-                self.register_df = df.filter(pl.col("Transaction Details").str.to_lowercase().str.contains("amazon|amzn"))
+                filter_expr = pl.col("Transaction Details").fill_null("").str.to_lowercase().str.contains("amazon|amzn")
+                if "Note" in df.columns:
+                    filter_expr = filter_expr | pl.col("Note").fill_null("").str.to_lowercase().str.contains("amazon")
+                self.register_df = df.filter(filter_expr)
             except Exception as e:
                 logger.error(f"Failed to load {self.register_path}: {e}")
 
@@ -78,23 +81,28 @@ class AmazonProcessor:
             logger.info("Skipping personal items profile (no register data).")
             return
             
-        register_records = self.register_df.select(["Date", "Amount"]).to_dicts()
+        max_register_date = self.register_df["Date"].max()
+        register_records = self.register_df.select(["Date", "Amount", "Transaction Details"]).to_dicts()
         
         used_register = set()
         
         if self.orders_df is not None and len(self.orders_df) > 0:
             shipment_totals = self.orders_df.group_by(["Order ID", "Ship Date", "Carrier Name & Tracking Number"]).agg(
                 pl.col("Total Amount").sum().alias("Shipment Total"),
-                pl.col("Product Name").alias("Products")
+                pl.col("Product Name").alias("Products"),
+                pl.col("Total Amount").alias("Item Amounts")
             )
             
             for row in shipment_totals.iter_rows(named=True):
                 ship_date = row["Ship Date"]
                 if ship_date is None:
                     continue
+                if max_register_date is not None and ship_date > max_register_date:
+                    continue
                     
                 total = row["Shipment Total"]
                 products = row["Products"]
+                item_amounts = row["Item Amounts"]
                 
                 matched = False
                 for i, reg in enumerate(register_records):
@@ -112,6 +120,23 @@ class AmazonProcessor:
                             break
                             
                 if not matched:
+                    for prod, item_amount in zip(products, item_amounts):
+                        for i, reg in enumerate(register_records):
+                            if i in used_register:
+                                continue
+                            if reg["Date"] is None or reg["Amount"] is None:
+                                continue
+                            days_diff = (reg["Date"] - ship_date).days
+                            if -3 <= days_diff <= 7:
+                                reg_details = reg.get("Transaction Details") or ""
+                                amount_match = item_amount is not None and abs(abs(reg["Amount"]) - item_amount) < 0.01
+                                name_match = bool(prod and reg_details and prod.lower() in reg_details.lower())
+                                if amount_match or name_match:
+                                    matched = True
+                                    used_register.add(i)
+                                    break
+                            
+                if not matched:
                     for product in products:
                         if product:
                             if len(product) > 60:
@@ -122,7 +147,10 @@ class AmazonProcessor:
 
     def get_personal_items_profile(self) -> list[str]:
         # Cap the profile to 50 items to prevent LLM prompt bloat
-        return sorted(list(self.personal_items_profile))[:50]
+        sorted_items = sorted(list(self.personal_items_profile))
+        if len(sorted_items) <= 50:
+            return sorted_items
+        return [sorted_items[int(i * len(sorted_items) / 50)] for i in range(50)]
 
     def process_transactions(self, bank_df: pl.DataFrame) -> pl.DataFrame:
         """

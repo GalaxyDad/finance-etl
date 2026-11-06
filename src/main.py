@@ -6,7 +6,7 @@ from datetime import datetime
 import argparse
 import uuid
 import glob
-from src.etl import process_bank_data, call_gemini_categorization, format_output, validate_pipeline, normalize_merchant_name, load_merchant_cache
+from src.etl import process_bank_data, call_gemini_categorization, format_output, validate_pipeline, normalize_merchant_name, load_merchant_cache, load_allowed_categories
 from src.amazon import AmazonProcessor
 import json
 
@@ -167,7 +167,8 @@ def main():
     output_df = format_output(df, mapping)
     
     logger.info("Running validation checks...")
-    is_valid, messages = validate_pipeline(raw_df, df, output_df)
+    allowed_categories = load_allowed_categories(reference_dir)
+    is_valid, messages = validate_pipeline(raw_df, df, output_df, allowed_categories=allowed_categories)
     for msg in messages:
         if "[FLAG]" in msg:
             logger.warning(msg)

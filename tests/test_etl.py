@@ -582,4 +582,55 @@ def test_call_gemini_defensive_json_parsing_list_format(mock_data_dir, monkeypat
     assert result['TEST_ARRAY_ITEM']['category'] == 'Shopping: Shopping'
 
 
+def test_normalize_merchant_name_patterns():
+    from src.etl import normalize_merchant_name
+
+    assert normalize_merchant_name("ONLINE BILL PAYMENT 123 (EXECUTED AT 2026-07-23)") == "ONLINE BILL PAYMENT"
+    assert normalize_merchant_name("eBay O*20-14037-34102") == "EBAY"
+    assert normalize_merchant_name("Amazon.Ca*X13Yo4Do3") == "AMAZON.CA"
+    assert normalize_merchant_name("DOLLARAMA # 739") == "DOLLARAMA"
+    assert normalize_merchant_name("SHOPPERS DRUG MART #14") == "SHOPPERS DRUG MART"
+    assert normalize_merchant_name("MCDONALD'S #23192 Q04") == "MCDONALD'S"
+    assert normalize_merchant_name("PETRO-CANADA 04866") == "PETRO-CANADA"
+    assert normalize_merchant_name("MCDONALDS 23192") == "MCDONALDS"
+    assert normalize_merchant_name("COSTCO WHOLESALE W1128") == "COSTCO WHOLESALE"
+    assert normalize_merchant_name("TARGET T-2258") == "TARGET"
+
+
+def test_validate_pipeline_allowed_categories(mock_data_dir):
+    from src.etl import load_allowed_categories
+
+    allowed = load_allowed_categories(mock_data_dir['reference_dir'])
+    assert "Food & Dining: Groceries" in allowed
+
+    raw_df = pl.DataFrame({
+        "Date": ["2023-01-01", "2023-01-02"],
+        "Transaction Details": ["Merchant A", "Merchant B"],
+        "Amount": [-10.0, -20.0],
+        "Account": ["acc1", "acc2"]
+    }).with_columns(pl.col("Date").str.strptime(pl.Date, "%Y-%m-%d"))
+
+    final_df_invalid = pl.DataFrame({
+        "Date": ["2023-01-01", "2023-01-02"],
+        "Transaction Details": ["Merchant A", "Merchant B"],
+        "Amount": [10.0, 20.0],
+        "Account": ["acc1", "acc2"],
+        "Category": ["Food & Dining: Groceries", "Utilities: Internet"]
+    })
+
+    is_valid, messages = validate_pipeline(raw_df, raw_df, final_df_invalid, allowed_categories=allowed)
+    assert is_valid is False
+    assert any("invalid categories" in msg and "Utilities: Internet" in msg for msg in messages)
+
+    final_df_valid = final_df_invalid.with_columns(
+        pl.when(pl.col("Category") == "Utilities: Internet")
+        .then(pl.lit("UNCATEGORIZED"))
+        .otherwise(pl.col("Category"))
+        .alias("Category")
+    )
+    is_valid_ok, _ = validate_pipeline(raw_df, raw_df, final_df_valid, allowed_categories=allowed)
+    assert is_valid_ok is True
+
+
+
 
