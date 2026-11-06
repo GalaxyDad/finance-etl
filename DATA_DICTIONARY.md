@@ -13,6 +13,7 @@ These are the raw bank statements parsed by the ETL.
 * **Format**: CSV
 * **Key Columns**:
   * `Date`: Date of transaction (YYYY-MM-DD, MM/DD/YYYY, or YYYY/MM/DD).
+  * `Activity Status`: Transaction status (rows with `PENDING` or `DECLINED` are automatically filtered out).
   * `Transaction Details` (or `Merchant Name`): Description of the transaction.
   * `Amount`: Transaction amount (negative for purchases, positive for payments).
   * `Reference Number`: Unique transaction ID (used for deduplication).
@@ -40,6 +41,7 @@ These are the raw bank statements parsed by the ETL.
   * `transaction_date`: Date of transaction (YYYY-MM-DD, MM/DD/YYYY, or YYYY/MM/DD).
   * `transaction_type`: Activity type (e.g., `Deposit`, `Withdrawal`, `Interest`, `Internal Transfer`, `Credit Card Payment`, `Spend`, `Reimbursement`, `Promotion`).
   * `transaction_sub_type`: Activity sub-type (e.g., `Aft`, `Bill Pay`, `E Transfer`, `Source`, `Prepaid`, `Atm`, `Cashback`, `Cheque`, `Incentive Bonus`).
+  * `status`: Activity status (rows with `pending`, `declined`, or `cancelled` are automatically filtered out).
   * `payee`: Counterparty / merchant name (used as `Transaction Details` when present; otherwise falls back to `transaction_type - transaction_sub_type` or `transaction_type`).
   * `amount`: Transaction amount (negative for withdrawals/spend, positive for deposits/interest/reimbursements).
 
@@ -48,6 +50,7 @@ These are the raw bank statements parsed by the ETL.
 * **Key Columns**:
   * `transaction_date`: Date of transaction (YYYY-MM-DD, MM/DD/YYYY, or YYYY/MM/DD).
   * `transaction_type`: Type of transaction (e.g., `Purchase`, `Payment`, `Refund`).
+  * `status`: Transaction status (rows with `pending`, `declined`, or `cancelled` are automatically filtered out).
   * `merchant`: Merchant name (used as `Transaction Details` when present; otherwise falls back to `transaction_type`).
   * `amount`: Transaction amount (negative for purchases, positive for payments/refunds).
 
@@ -98,9 +101,9 @@ These files provide taxonomy, historical context, and rules for LLM categorizati
 
 ## 3. Output Data (`data/processed/`)
 
-### 3.1 Consolidated Ledger (`consolidated_ledger_*.csv`)
-* **Format**: CSV
-* **Description**: The final, categorized, and consolidated dataset designed for the Google Sheet register.
+### 3.1 Consolidated Ledger (`consolidated_ledger_20*.csv` & `consolidated_ledger_latest.csv`)
+* **Format**: CSV (plus automatic headerless TSV copy to macOS clipboard via `pbcopy` unless `--no-clipboard` is passed).
+* **Description**: The final, categorized, and consolidated dataset designed for the Google Sheet register. Each run writes a uniquely timestamped file and updates `consolidated_ledger_latest.csv`.
 * **Strict Schema** (Must remain in this exact order):
   1. `Year Month`: (Always Blank).
   2. `Date`: YYYY-MM-DD.

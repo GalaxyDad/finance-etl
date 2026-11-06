@@ -65,6 +65,10 @@ class RogersParser(BankParser):
     def parse(self, filepath: str) -> pl.DataFrame:
         df = pl.read_csv(filepath, null_values=[""], infer_schema_length=0)
         df = df.rename({col: col.strip() for col in df.columns})
+        if "Activity Status" in df.columns:
+            df = df.filter(
+                ~pl.col("Activity Status").fill_null("").str.strip_chars().str.to_uppercase().is_in(["PENDING", "DECLINED"])
+            )
         df = df.with_columns(
             pl.coalesce([
                 pl.col('Date').str.strptime(pl.Date, "%Y-%m-%d", strict=False),
@@ -150,6 +154,10 @@ class WSActivitiesParser(BankParser):
             ~pl.col('transaction_date').str.starts_with("As of") &
             pl.col('transaction_date').str.contains(r"^\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4}")
         )
+        if "status" in df.columns:
+            df = df.filter(
+                ~pl.col("status").fill_null("").str.strip_chars().str.to_lowercase().is_in(["pending", "declined", "cancelled"])
+            )
         df = df.with_columns(
             pl.coalesce([
                 pl.col('transaction_date').str.strptime(pl.Date, "%Y-%m-%d", strict=False),
@@ -179,6 +187,10 @@ class WSCreditParser(BankParser):
             ~pl.col('transaction_date').str.starts_with("As of") &
             pl.col('transaction_date').str.contains(r"^\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4}")
         )
+        if "status" in df.columns:
+            df = df.filter(
+                ~pl.col("status").fill_null("").str.strip_chars().str.to_lowercase().is_in(["pending", "declined", "cancelled"])
+            )
         df = df.with_columns(
             pl.coalesce([
                 pl.col('transaction_date').str.strptime(pl.Date, "%Y-%m-%d", strict=False),
@@ -216,10 +228,12 @@ def _ci_glob(directory: str, pattern: str) -> list[str]:
 
 def process_bank_data(raw_dir):
     dfs = []
+    matched_files = set()
     
     for parser in BANK_PARSERS:
         files = _ci_glob(raw_dir, parser.file_pattern)
         for f in files:
+            matched_files.add(f)
             try:
                 df = parser.parse(f)
                 if len(df) > 0:
@@ -230,6 +244,10 @@ def process_bank_data(raw_dir):
                     dfs.append(df)
             except Exception as e:
                 logger.error(f"Error parsing file {f} with {parser.__class__.__name__}: {e}")
+                
+    for f in _ci_glob(raw_dir, "*.csv"):
+        if f not in matched_files:
+            logger.warning(f"Unrecognized CSV file in {raw_dir} skipped (no matching parser): {os.path.basename(f)}")
                 
     if not dfs:
         return pl.DataFrame(schema={"Date": pl.Date, "Transaction Details": pl.Utf8, "Amount": pl.Float64, "Account": pl.Utf8})

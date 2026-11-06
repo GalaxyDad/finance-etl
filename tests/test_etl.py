@@ -632,5 +632,70 @@ def test_validate_pipeline_allowed_categories(mock_data_dir):
     assert is_valid_ok is True
 
 
+def test_process_bank_data_warns_on_unrecognized_csv(tmp_path, caplog):
+    import logging
+    unknown_csv = tmp_path / "mystery_bank_statement.csv"
+    unknown_csv.write_text("Date,Description,Amount\n2026-01-01,Test,10.00\n")
+
+    with caplog.at_level(logging.WARNING):
+        df = process_bank_data(str(tmp_path))
+
+    assert len(df) == 0
+    assert any("Unrecognized CSV file" in rec.message and "mystery_bank_statement.csv" in rec.message for rec in caplog.records)
+
+
+def test_bank_parsers_filter_pending_and_declined(tmp_path):
+    from src.etl import RogersParser, WSActivitiesParser, WSCreditParser
+
+    rogers_file = tmp_path / "rogers_transactions_status.csv"
+    rogers_file.write_text(
+        "Date,Activity Status,Merchant Name,Amount\n"
+        "2026-08-01,APPROVED,GOOD STORE,25.00\n"
+        "2026-08-02,PENDING,PENDING STORE,30.00\n"
+        "2026-08-03,DECLINED,DECLINED STORE,40.00\n"
+    )
+    rogers_df = RogersParser().parse(str(rogers_file))
+    assert len(rogers_df) == 1
+    assert rogers_df["Transaction Details"][0] == "GOOD STORE"
+
+    ws_act_file = tmp_path / "chequing-activities-status.csv"
+    ws_act_file.write_text(
+        "transaction_date,transaction_time,account_number,account_type,transaction_type,transaction_sub_type,status,payee,payee_email,amount,currency,notes\n"
+        "2026-08-01,00:00:00,44916765,Chequing,Withdrawal,Aft,Completed,HYDRO,,-50.00,CAD,\n"
+        "2026-08-02,00:00:00,44916765,Chequing,Withdrawal,Aft,Pending,PENDING BILL,,-60.00,CAD,\n"
+        "2026-08-03,00:00:00,44916765,Chequing,Withdrawal,Aft,Cancelled,CANCELLED BILL,,-70.00,CAD,\n"
+    )
+    ws_act_df = WSActivitiesParser().parse(str(ws_act_file))
+    assert len(ws_act_df) == 1
+    assert ws_act_df["Transaction Details"][0] == "HYDRO"
+
+    ws_cc_file = tmp_path / "credit-card-activities-status.csv"
+    ws_cc_file.write_text(
+        "transaction_date,transaction_type,status,merchant,amount,currency,notes,category\n"
+        "2026-08-01,Purchase,Completed,COFFEE,-5.00,CAD,,Dining\n"
+        "2026-08-02,Purchase,Pending,PENDING COFFEE,-5.00,CAD,,Dining\n"
+        "2026-08-03,Purchase,Declined,DECLINED COFFEE,-5.00,CAD,,Dining\n"
+    )
+    ws_cc_df = WSCreditParser().parse(str(ws_cc_file))
+    assert len(ws_cc_df) == 1
+    assert ws_cc_df["Transaction Details"][0] == "COFFEE"
+
+
+def test_run_preflight_checks(mock_data_dir):
+    import logging
+    from src.main import run_preflight_checks
+
+    raw_df = process_bank_data(mock_data_dir['raw_dir'])
+    logger = logging.getLogger("test_preflight")
+    max_reg_date = run_preflight_checks(
+        mock_data_dir['raw_dir'],
+        mock_data_dir['reference_dir'],
+        raw_df,
+        logger
+    )
+    assert max_reg_date == "2024-01-03"
+
+
+
 
 
