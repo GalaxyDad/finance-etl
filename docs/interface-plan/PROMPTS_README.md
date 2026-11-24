@@ -6,15 +6,30 @@ Each prompt is designed to be executed autonomously from start to finish by a co
 
 ---
 
-## Execution Order & Scope Summary
+## Execution Order, Recommended Model & Scope Summary
 
-| Order | Prompt File | Scope & Key Deliverables | Expected Duration |
-| :---: | :--- | :--- | :---: |
-| **1** | [`prompts/01_core_backend_and_security.md`](prompts/01_core_backend_and_security.md) | **Core Loopback Server, Security Middleware & Path Confinement**: Creates `src/ui/security.py`, `src/ui/server.py`, placeholder `src/ui/static/index.html`, `.gitignore` updates, and `tests/test_ui_security.py` (loopback guard, `Host` allowlist, `/launch` cookie bootstrap, CSRF, CSP, `SafePathPolicy`, atomic writes, idle reaper). | ~4–6 min |
-| **2** | [`prompts/02_file_intake_inventory_and_ui_shell.md`](prompts/02_file_intake_inventory_and_ui_shell.md) | **Guided File Intake, Live Inventory, Clipboard Utility & Visual Workspace UI**: Creates `src/ui/files.py`, full vanilla frontend (`index.html`, `styles.css`, `app.js`), file/clipboard endpoints in `src/ui/server.py`, and `tests/test_ui_files.py` (all 9 CSV formats, `409` overwrite protection, Polars inventory, `pbcopy` TSV utility). | ~5–8 min |
-| **3** | [`prompts/03_rules_editor_and_live_execution.md`](prompts/03_rules_editor_and_live_execution.md) | **Rule & Hint Editor, Pipeline Progress Hooks & Live SSE Execution**: Creates `src/ui/rules.py` and `src/ui/runner.py`, adds opt-in `FINANCE_ETL_PROGRESS_FD` hooks to `src/main.py` and `src/etl.py`, wires rules/jobs/SSE in `server.py` and `app.js`, and adds `tests/test_ui_rules_and_runner.py`. | ~6–9 min |
-| **4** | [`prompts/04_macos_launcher_and_lifecycle.md`](prompts/04_macos_launcher_and_lifecycle.md) | **Frictionless macOS `.app` Bundle & `ui.sh` Lifecycle Wrapper**: Creates `ui.sh` (single-instance start/reuse, `--no-open`, `--status`, `--stop`), `scripts/macos_app.sh` (`install`, `uninstall`, `status` for `Finance ETL.app`), and `tests/test_macos_launcher.py`. | ~4–6 min |
-| **5** | [`prompts/05_e2e_verification_and_docs_polish.md`](prompts/05_e2e_verification_and_docs_polish.md) | **Comprehensive E2E Suite, Security/Rule Audit & Evergreen Docs**: Creates `tests/test_ui_e2e.py` (full HTTP/SSE lifecycle from file intake through cached ledger export and clipboard copy), verifies zero `print()` calls and zero CLI regressions, and updates `README.md` and `DATA_DICTIONARY.md`. | ~4–6 min |
+Because architectural design, security boundaries, and cross-module contracts were already resolved upfront using **Carbon (`High`)**, these implementation prompts are engineered to run on faster, lower-cost models (**Neon** and **Hydrogen**) without sacrificing first-pass test reliability.
+
+| Order | Prompt File | Recommended Model | Thinking Level | Scope & Key Deliverables | Expected Duration |
+| :---: | :--- | :---: | :---: | :--- | :---: |
+| **1** | [`prompts/01_core_backend_and_security.md`](prompts/01_core_backend_and_security.md) | **Neon** | **Medium** | **Core Loopback Server, Security Middleware & Path Confinement**: Creates `src/ui/security.py`, `src/ui/server.py`, placeholder `src/ui/static/index.html`, `.gitignore` updates, and `tests/test_ui_security.py` (loopback guard, `Host` allowlist, `/launch` cookie bootstrap, CSRF, CSP, `SafePathPolicy`, atomic writes, idle reaper). | ~4–6 min |
+| **2** | [`prompts/02_file_intake_inventory_and_ui_shell.md`](prompts/02_file_intake_inventory_and_ui_shell.md) | **Neon** | **Medium** | **Guided File Intake, Live Inventory, Clipboard Utility & Visual Workspace UI**: Creates `src/ui/files.py`, full vanilla frontend (`index.html`, `styles.css`, `app.js`), file/clipboard endpoints in `src/ui/server.py`, and `tests/test_ui_files.py` (all 9 CSV formats, `409` overwrite protection, Polars inventory, `pbcopy` TSV utility). | ~5–8 min |
+| **3** | [`prompts/03_rules_editor_and_live_execution.md`](prompts/03_rules_editor_and_live_execution.md) | **Neon** | **High** | **Rule & Hint Editor, Pipeline Progress Hooks & Live SSE Execution**: Creates `src/ui/rules.py` and `src/ui/runner.py`, adds opt-in `FINANCE_ETL_PROGRESS_FD` hooks to `src/main.py` and `src/etl.py`, wires rules/jobs/SSE in `server.py` and `app.js`, and adds `tests/test_ui_rules_and_runner.py`. | ~6–9 min |
+| **4** | [`prompts/04_macos_launcher_and_lifecycle.md`](prompts/04_macos_launcher_and_lifecycle.md) | **Hydrogen** | **Medium** | **Frictionless macOS `.app` Bundle & `ui.sh` Lifecycle Wrapper**: Creates `ui.sh` (single-instance start/reuse, `--no-open`, `--status`, `--stop`), `scripts/macos_app.sh` (`install`, `uninstall`, `status` for `Finance ETL.app`), and `tests/test_macos_launcher.py`. | ~3–5 min |
+| **5** | [`prompts/05_e2e_verification_and_docs_polish.md`](prompts/05_e2e_verification_and_docs_polish.md) | **Neon** | **Medium** | **Comprehensive E2E Suite, Security/Rule Audit & Evergreen Docs**: Creates `tests/test_ui_e2e.py` (full HTTP/SSE lifecycle from file intake through cached ledger export and clipboard copy), verifies zero `print()` calls and zero CLI regressions, and updates `README.md` and `DATA_DICTIONARY.md`. | ~4–6 min |
+
+### Model & Thinking Level Selection Rationale
+
+- **Neon (`Medium` for Prompts 01, 02, 05; `High` for Prompt 03)**:
+  - Prompts **01**, **02**, and **05** span security middleware, multi-format Polars CSV inspection, synchronized HTML/CSS/JS state, and full-stack HTTP/SSE integration tests. **Neon (`Medium`)** gives strong multi-file accuracy at a fraction of Argon/Carbon cost.
+  - Prompt **03** is the highest-concurrency step in the sequence (`os.pipe()` `pass_fds` subprocess IPC across `src/main.py` and `src/etl.py`, thread-safe SSE fan-out + replay buffers, and `.keywords_hash` cache-invalidation synchronization). Bumping **Neon** to **`High`** avoids subtle pipe/thread race conditions on the first pass.
+- **Hydrogen (`Medium` for Prompt 04)**:
+  - Prompt **04** consists of concrete POSIX shell wrappers (`ui.sh`, `scripts/macos_app.sh`), static `Info.plist` generation, and isolated CLI lifecycle tests—ideal for fast, minimal-cost execution on **Hydrogen (`Medium`)**.
+- **Why Not `Low` or `Very High`?**:
+  - `Low` thinking increases test-fix retry loops on security and threading assertions (costing more total turns than `Medium`), while `Very High` spends unnecessary reasoning quota given that exact method signatures, route contracts, and edge cases are already specified in each prompt.
+- **When to Use `Orchestrator`, `Argon`, or `Carbon`**:
+  - **Orchestrator**: Good hands-off option if you want to leave a single mode selected across all 5 runs without manually switching between **Neon** and **Hydrogen**, though explicit **Neon** / **Hydrogen** selection avoids extra upfront planning overhead since each prompt is already decomposed.
+  - **Argon (`High`) / Carbon (`High`)**: Not needed for standard execution; reserve only as an escalation fallback if an environment-specific failure ever persists past two automated self-fix iterations.
 
 ---
 
