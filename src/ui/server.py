@@ -602,6 +602,12 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entry point for launching the loopback UI server."""
     ensure_ui_logger()
     parser = argparse.ArgumentParser(description="Personal Finance ETL local visual interface server")
+    parser.add_argument(
+        "--repo-root",
+        type=str,
+        default=None,
+        help="Repository or workspace root directory (defaults to project root)",
+    )
     parser.add_argument("--port", type=int, default=0, help="Loopback port to bind (0 for ephemeral)")
     parser.add_argument(
         "--idle-timeout",
@@ -611,7 +617,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    repo_root = Path(__file__).resolve().parents[2]
+    repo_root = Path(args.repo_root).resolve() if args.repo_root else Path(__file__).resolve().parents[2]
     server = create_ui_server(
         repo_root=repo_root,
         host="127.0.0.1",
