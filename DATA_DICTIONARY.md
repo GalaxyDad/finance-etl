@@ -100,6 +100,10 @@ These files provide taxonomy, historical context, and rules for LLM categorizati
 * `personal_soft_filter_exclusions.txt`: List of concepts to explicitly exclude from being soft-filtered.
 * `category_hints.txt`: Custom instructions to override or steer LLM categorizations.
 
+### 2.6 Auxiliary Reference Cache & State Files
+* `merchant_cache.json` (git-ignored): Incremental JSON cache mapping normalized merchant names to Gemini categorization objects (`category`, `categorization_explanation`, `flag`, `suggested_filter`, `filter_reason`). Saved incrementally after each 50-merchant batch and automatically invalidated when active rules change.
+* `.keywords_hash` (git-ignored): SHA-256 digest of the sorted active lines across `personal_soft_filter_keywords.txt`, `personal_soft_filter_exclusions.txt`, and `category_hints.txt`, used to detect rule changes and trigger `merchant_cache.json` invalidation.
+
 ## 3. Output Data (`data/processed/`)
 
 ### 3.1 Consolidated Ledger (`consolidated_ledger_20*.csv` & `consolidated_ledger_latest.csv`)
@@ -119,3 +123,14 @@ These files provide taxonomy, historical context, and rules for LLM categorizati
   11. `Suggested Filter`: "Yes" or "No".
   12. `Filter Reason`: Context if Suggested Filter is "Yes" (e.g., `"Credit Card Payment"`, `"Matched Transfer (<Account A> <-> <Account B>)"`, `"Refunded Item"`, `"Likely Personal Item"`, or matched custom keyword).
   13. `Additional Row Notes`: (Always Blank).
+
+### 3.2 Run Manifest (`run_manifest.jsonl`)
+* **Format**: JSON Lines (`.jsonl`), one JSON object appended per non-dry-run pipeline execution.
+* **Key Fields**:
+  * `timestamp`: Run timestamp (`YYYYMMDD_HHMMSS`).
+  * `input_files_total_rows`: Row count post-Amazon expansion.
+  * `input_account_rows`: Per-account output row count map.
+  * `total_output_rows`: Total rows exported to the consolidated ledger.
+  * `cache_hits` / `cache_misses`: Normalized merchant cache hit/miss counts.
+  * `validation_passed`: Boolean result of `validate_pipeline()`.
+  * `output_filename`: Timestamped consolidated ledger filename written for the run.

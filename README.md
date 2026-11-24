@@ -11,6 +11,12 @@ This project is a local Python ETL (Extract, Transform, Load) pipeline designed 
   - [3. Provide Data](#3-provide-data)
   - [4. Verification & Execution](#4-verification--execution)
   - [5. Post-Processing & Importing the Output File](#5-post-processing--importing-the-output-file)
+- [Visual Interface & macOS App](#visual-interface--macos-app)
+  - [Frictionless macOS Setup & Teardown](#frictionless-macos-setup--teardown)
+  - [Visual Control Panel](#visual-control-panel)
+  - [Guided File Intake & Live Inventory](#guided-file-intake--live-inventory)
+  - [In-App Rule & Hint Editor](#in-app-rule--hint-editor)
+  - [Local-Only Security Model](#local-only-security-model)
 - [Amazon Data & Personal Filtering](#amazon-data--personal-filtering)
   - [How to Request Amazon Data (Amazon.ca)](#how-to-request-amazon-data-amazonca)
   - [Data Update Expectations & Workflow](#data-update-expectations--workflow)
@@ -53,12 +59,22 @@ finance-etl/
 │   │   └── merchant_cache.json
 │   └── processed/                        # Timestamped consolidated output ledgers + consolidated_ledger_latest.csv
 ├── src/
-│   ├── main.py                           # CLI entry point, pre-flight checks, logging, and pipeline orchestration
+│   ├── main.py                           # CLI entry point, pre-flight checks, logging, opt-in progress hooks, and pipeline orchestration
 │   ├── etl.py                            # Data parsers, normalization, Gemini LLM API interface, cache management
-│   └── amazon.py                         # Amazon shipment/refund reconciliation and item expansion engine
-├── tests/                                # Pytest test suite (unit tests and integration mocks)
-├── run.sh                                # Zero-friction wrapper script (auto-activates venv and sets PYTHONPATH=.)
-├── requirements.txt                      # Python dependencies (polars, google-genai, pytest, etc.)
+│   ├── amazon.py                         # Amazon shipment/refund reconciliation and item expansion engine
+│   └── ui/                               # Zero-dependency stdlib local web interface (loopback server, intake, rules, SSE runner)
+│       ├── security.py                   # Loopback guard, Host/CSRF/cookie auth, CSP, and SafePathPolicy
+│       ├── files.py                      # Guided CSV auto-router, overwrite guard, Polars inventory, and clipboard utility
+│       ├── rules.py                      # Allowlisted .txt rule editor with automatic merchant cache sync
+│       ├── runner.py                     # Single-flight subprocess runner with os.pipe() progress telemetry & SSE broker
+│       ├── server.py                     # Multi-threaded 127.0.0.1 HTTP/SSE server with automatic idle shutdown
+│       └── static/                       # Unbundled vanilla HTML5, CSS, and ES2022 frontend (zero external URLs)
+├── scripts/
+│   └── macos_app.sh                      # Installer/uninstaller for ~/Applications/Finance ETL.app
+├── tests/                                # Pytest test suite (ETL, Amazon, UI security/intake/rules/runner/launcher/E2E)
+├── run.sh                                # Zero-friction CLI wrapper (auto-activates venv and sets PYTHONPATH=.)
+├── ui.sh                                 # Local UI lifecycle launcher (--no-open, --status, --stop)
+├── requirements.txt                      # Core Python dependencies (polars, google-genai, pytest, python-dotenv)
 ├── DATA_DICTIONARY.md                    # Evergreen data dictionary detailing input/output file schemas
 └── README.md                             # Project documentation
 ```
@@ -155,6 +171,55 @@ Once the pipeline runs, it writes both a timestamped CSV file (`consolidated_led
    * Review `LLM Categorization Flag` for any brief explanations where Gemini was uncertain about a categorization.
 3. **Import into Google Sheet**: Copy and paste the 13-column ledger rows directly into your shared **Jenn Mike Finance Tracker** Google Sheet register.
 4. **Update Reference Register (Optional)**: After reviewing and finalizing your transactions in the shared Google Sheet, export/copy the updated register back to `data/reference/Jenn Mike Finance Tracker - Mike Transaction Register.csv` to keep historical LLM context and the Personal Items Profile up to date.
+
+## Visual Interface & macOS App
+
+In addition to the `./run.sh` CLI, the project includes a zero-dependency, local-only visual workspace built strictly on Python 3's standard library (`http.server.ThreadingHTTPServer`) and unbundled vanilla HTML5/CSS/ES2022.
+
+### Frictionless macOS Setup & Teardown
+Install a native **`Finance ETL.app`** launcher into `~/Applications` (Spotlight, Dock, and Finder ready, with `LSUIElement=true` so no stray Terminal window opens):
+```bash
+# Install ~/Applications/Finance ETL.app (no sudo required)
+./scripts/macos_app.sh install
+
+# Check bundle installation and background server status
+./scripts/macos_app.sh status
+
+# Stop the background server and remove ~/Applications/Finance ETL.app
+./scripts/macos_app.sh uninstall
+```
+
+You can also launch or manage the local UI directly from the terminal:
+```bash
+# Start (or reuse) the background server and open the UI in your default browser
+./ui.sh
+
+# Check running status or stop the background server manually
+./ui.sh --status
+./ui.sh --stop
+```
+The server reuses a single live instance across launches and **automatically shuts down after 15 minutes of inactivity** once all browser tabs are closed and no jobs are running.
+
+### Visual Control Panel
+- **Workflow Presets**: One-click presets for **Incremental Dry-Run Preview** (`--since-last-register --lookback-days 3 --dry-run`), **Full Incremental Run**, **Full Staged Ledger Run**, and **Custom Date Range**.
+- **Full CLI Flag Parity**: Visual controls for all 10 `src/main.py` flags with a live `./run.sh ...` command preview box.
+- **Live Progress & Streaming Console**: Real-time 5-stage progress tracker (`Extract & Parse`, `Filter & Amazon`, `Categorize (Gemini)` with 50-merchant batch progress, `Validate`, and `Export & Clipboard`) paired with a color-coded, filterable Server-Sent Events (SSE) log viewer.
+- **Quick Actions**: One-click **Copy Latest Output to Clipboard** (re-copies headerless 13-column TSV from `consolidated_ledger_latest.csv` via `pbcopy`), **Run Test Suite** (`pytest tests/ -v`), and **Quit Server**.
+
+### Guided File Intake & Live Inventory
+- Drag-and-drop or multi-file browse for all 5 bank CSV formats (Rogers, Simplii, headerless CIBC — auto-prefixed with `cibc_` when uploaded under a generic filename — Wealthsimple Chequing, and Wealthsimple Credit) and all 4 canonical reference CSVs (`Categories.csv`, `Mike Transaction Register.csv`, `Order History.csv`, `Refund Details.csv`).
+- **Accidental Overwrite Protection**: Uploading over an existing file pauses with a native confirmation dialog (`Replace File` vs `Skip`) before atomically replacing it.
+- **Live Polars Inventory**: Displays staged raw CSVs (flagging unrecognized files), archived batch counts, canonical reference dataset row counts and date/category coverage, and latest output status.
+
+### In-App Rule & Hint Editor
+- Edit `category_hints.txt`, `personal_soft_filter_keywords.txt`, and `personal_soft_filter_exclusions.txt` directly in the browser with active-rule counters and automatic template creation.
+- Editing active rules immediately invalidates `data/reference/merchant_cache.json` and updates `.keywords_hash` so even an immediate `--dry-run` reflects the updated API call count; comment-only or whitespace-only edits preserve the cache.
+
+### Local-Only Security Model
+- **Strict Loopback Binding**: Refuses any bind address other than `127.0.0.1` on an ephemeral port (`127.0.0.1:0`) and validates `client_address == "127.0.0.1"`.
+- **DNS Rebinding Defense**: Rejects any request whose `Host` header does not exactly match `127.0.0.1:<port>` (`403 Forbidden`).
+- **Session & CSRF Protection**: Uses a per-boot 256-bit `bootstrap_token` stored in `0600` `.runtime/ui_server.json` (inside `0700` `.runtime/`) exchanged at `/launch?token=...` for an `HttpOnly; SameSite=Strict` session cookie, plus mandatory `X-CSRF-Token`, `Origin`, and `Sec-Fetch-Site` validation on all mutating endpoints with zero CORS headers.
+- **Strict CSP & Path Confinement**: Enforces `default-src 'none'` CSP (zero external URLs/CDNs), rejects path traversal, dotfiles (`.env`), and symlinks via `SafePathPolicy`, performs atomic temp-file writes, and runs all subprocesses with `shell=False`.
 
 ## Amazon Data & Personal Filtering
 
