@@ -7,7 +7,7 @@ This document defines the expected schema for all input (raw and reference) and 
 
 ## 1. Input Data (`data/raw/`)
 
-These are the raw bank statements parsed by the ETL.
+These are the raw bank statements parsed by the ETL. Files are matched first by filename pattern (`file_pattern`) and secondarily by CSV header-signature auto-detection (except headerless CIBC files).
 
 ### 1.1 Rogers Credit Card (`rogers_transactions*.csv`)
 * **Format**: CSV
@@ -65,7 +65,7 @@ These files provide taxonomy, historical context, and rules for LLM categorizati
 
 ### 2.2 Historical Register (`Jenn Mike Finance Tracker - Mike Transaction Register.csv`)
 * **Format**: CSV
-* **Description**: Past categorized transactions. Used for deduplicated, deterministically seeded (`seed=42`) few-shot prompting and personal item profile building (bounded by `max_register_date`).
+* **Description**: Past categorized transactions. Used for normalized, token-similarity-ranked (`seed=42` tie-broken, `AMZN Mktp` noise-filtered) few-shot prompting, register-aware boundary/lookback anti-join deduplication (`--since-last-register`), and personal item profile building (bounded by `max_register_date`).
 * **Key Columns**:
   * `Date`: Date of the transaction.
   * `Transaction Details`: Merchant name or expanded item description.
@@ -76,7 +76,7 @@ These files provide taxonomy, historical context, and rules for LLM categorizati
 ### 2.3 Amazon Orders (`Order History.csv`)
 * **Format**: CSV
 * **Source**: Downloaded via Amazon.ca's "Request your information" data export (under "Your Orders"). See `README.md` for the step-by-step export process.
-* **Description**: Export of Amazon order history used for line-item expansion.
+* **Description**: Export of Amazon order history used for line-item expansion (matched within a `-3` to `+7` day window and up to `$0.05` tax-rounding tolerance with cent-exact residual adjustment).
 * **Key Columns**: 
   * `Order ID`: Amazon order identifier.
   * `Ship Date`: Shipment date (used to match bank charges within a -3 to +7 day window).
@@ -88,11 +88,12 @@ These files provide taxonomy, historical context, and rules for LLM categorizati
 ### 2.4 Amazon Refunds (`Refund Details.csv`)
 * **Format**: CSV
 * **Source**: Downloaded via Amazon.ca's "Request your information" data export (under "Your Orders"). See `README.md` for the step-by-step export process.
-* **Description**: Export of Amazon returns/refunds.
+* **Description**: Export of Amazon returns/refunds (automatically deduplicated on `Order ID`, `Refund Date`, and `Refund Amount`, and filtered for completed reversals).
 * **Key Columns**:
   * `Order ID`: Amazon order identifier.
   * `Refund Date`: Date refund was issued.
   * `Refund Amount`: Amount refunded.
+  * `Reversal Status` (optional): Filtered to exclude `Pending`, `Failed`, or `Cancelled` rows.
 
 ### 2.5 Text Rule Files
 * `personal_soft_filter_keywords.txt`: List of custom keywords/semantic concepts to soft-filter as personal items.
@@ -116,5 +117,5 @@ These files provide taxonomy, historical context, and rules for LLM categorizati
   9. `Categorization Explanation`: Brief explanation (10 words or less) from Gemini.
   10. `LLM Categorization Flag`: Brief explanation if categorization was difficult.
   11. `Suggested Filter`: "Yes" or "No".
-  12. `Filter Reason`: Context if Suggested Filter is "Yes".
+  12. `Filter Reason`: Context if Suggested Filter is "Yes" (e.g., `"Credit Card Payment"`, `"Matched Transfer (<Account A> <-> <Account B>)"`, `"Refunded Item"`, `"Likely Personal Item"`, or matched custom keyword).
   13. `Additional Row Notes`: (Always Blank).

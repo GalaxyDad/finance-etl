@@ -595,6 +595,9 @@ def test_normalize_merchant_name_patterns():
     assert normalize_merchant_name("MCDONALDS 23192") == "MCDONALDS"
     assert normalize_merchant_name("COSTCO WHOLESALE W1128") == "COSTCO WHOLESALE"
     assert normalize_merchant_name("TARGET T-2258") == "TARGET"
+    assert normalize_merchant_name("SQ *BREATHE WELL CPAP") == "SQ *BREATHE WELL CPAP"
+    assert normalize_merchant_name("GOOGLE *YouTubePremium") == "GOOGLE *YOUTUBEPREMIUM"
+    assert normalize_merchant_name("COSTCO WHOLESALE W1128 OSHAWA, ON") == "COSTCO WHOLESALE OSHAWA, ON"
 
 
 def test_validate_pipeline_allowed_categories(mock_data_dir):
@@ -694,6 +697,162 @@ def test_run_preflight_checks(mock_data_dir):
         logger
     )
     assert max_reg_date == "2024-01-03"
+
+
+def test_filter_since_last_register_recovers_late_posted_transactions(mock_data_dir):
+    import datetime
+    from src.etl import filter_since_last_register
+
+    ref_dir = mock_data_dir['reference_dir']
+    reg_path = os.path.join(ref_dir, "Jenn Mike Finance Tracker - Mike Transaction Register.csv")
+    with open(reg_path, "w") as f:
+        f.write(
+            "Year Month,Date,Transaction Details,Amount,Category,Account,Note,Reporting Category\n"
+            "2026-06,2026-06-30,LOBLAWS #1064,13.47,Food & Dining: Groceries,rogers_cc,,Food & Dining\n"
+        )
+
+    raw_df = pl.DataFrame({
+        "Date": [
+            datetime.date(2026, 6, 29),
+            datetime.date(2026, 6, 30),
+            datetime.date(2026, 6, 30),
+            datetime.date(2026, 7, 1)
+        ],
+        "Transaction Details": [
+            "THE HOME DEPOT #7240",
+            "LOBLAWS #1064",
+            "STARBUCKS #6215",
+            "FOODLAND #6837"
+        ],
+        "Amount": [-45.00, -13.47, -6.16, -27.94],
+        "Account": ["rogers_cc", "rogers_cc", "rogers_cc", "rogers_cc"]
+    })
+
+    # With lookback_days=0, checks boundary date 2026-06-30: drops LOBLAWS (in register), keeps STARBUCKS (same-day unreconciled) and FOODLAND
+    filtered_0 = filter_since_last_register(raw_df, ref_dir, "2026-06-30", lookback_days=0)
+    assert filtered_0["Transaction Details"].to_list() == ["STARBUCKS #6215", "FOODLAND #6837"]
+
+    # With lookback_days=2, also recovers THE HOME DEPOT (late-posted from 2026-06-29)
+    filtered_2 = filter_since_last_register(raw_df, ref_dir, "2026-06-30", lookback_days=2)
+    assert filtered_2["Transaction Details"].to_list() == ["THE HOME DEPOT #7240", "STARBUCKS #6215", "FOODLAND #6837"]
+
+
+def test_header_signature_autodetection_and_parse_report(tmp_path):
+    from src.etl import get_last_parse_report
+
+    # Write a Simplii-formatted file with a custom non-matching filename
+    custom_simplii = tmp_path / "october_bank_export.csv"
+    custom_simplii.write_text("Date,Transaction Details,Funds Out,Funds In\n2026-10-05,  COFFEE SHOP  ,4.50,\n")
+
+    # Write an unrecognized file
+    unknown_csv = tmp_path / "random_notes.csv"
+    unknown_csv.write_text("ColA,ColB\n1,2\n")
+
+    df = process_bank_data(str(tmp_path))
+    assert len(df) == 1
+    assert df["Transaction Details"][0] == "COFFEE SHOP"
+    assert df["Account"][0] == "simplii"
+
+    report = get_last_parse_report()
+    assert str(custom_simplii) in report["parsed_files"]
+    assert str(unknown_csv) in report["skipped_files"]
+    assert len(report["failed_files"]) == 0
+
+
+def test_select_relevant_history_and_strict_category_cache_guard(mock_data_dir, monkeypatch):
+    from unittest.mock import MagicMock
+    from src.etl import select_relevant_history, call_gemini_categorization, load_merchant_cache
+
+    reg_df = pl.DataFrame({
+        "Transaction Details": [
+            "AMZN Mktp CA*R02326IR0 WWW.AMAZO",
+            "PETRO-CANADA 04866",
+            "STARBUCKS COFFEE #6215"
+        ],
+        "Category": [
+            "Home: Home Goods",
+            "Auto & Transport: Gas & Fuel",
+            "Food & Dining: Coffee Shops"
+        ]
+    })
+    history = select_relevant_history(reg_df, chunk_merchants=["PETRO-CANADA 35073"], limit=10)
+    # AMZN Mktp noise is filtered out, and PETRO-CANADA is ranked first by token overlap
+    assert all("AMZN Mktp" not in item["merchant"] for item in history)
+    assert history[0]["merchant"] == "PETRO-CANADA 04866"
+
+    # Test strict_categories=True rejects hallucinated categories from being cached
+    reference_dir = mock_data_dir['reference_dir']
+    cache_path = os.path.join(reference_dir, 'merchant_cache.json')
+    if os.path.exists(cache_path):
+        os.remove(cache_path)
+
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.text = '{"VALID_STORE": {"category": "Food & Dining: Groceries", "categorization_explanation": "Ok", "flag": "", "suggested_filter": "No", "filter_reason": ""}, "HALLUCINATED_STORE": {"category": "MadeUp: Category", "categorization_explanation": "Bad", "flag": "", "suggested_filter": "No", "filter_reason": ""}}'
+    mock_client.models.generate_content.return_value = mock_response
+
+    mock_genai = MagicMock()
+    mock_genai.Client.return_value = mock_client
+    monkeypatch.setattr('src.etl.genai', mock_genai)
+
+    res = call_gemini_categorization(
+        ["VALID_STORE", "HALLUCINATED_STORE"],
+        reference_dir,
+        strict_categories=True
+    )
+    assert "VALID_STORE" in res
+    assert "HALLUCINATED_STORE" not in res
+    cached = load_merchant_cache(reference_dir)
+    assert "HALLUCINATED_STORE" not in cached
+
+
+def test_mark_paired_transfers_in_format_output():
+    import datetime
+    df = pl.DataFrame({
+        "Date": [datetime.date(2026, 1, 7), datetime.date(2026, 1, 7), datetime.date(2026, 1, 8)],
+        "Transaction Details": [
+            "INTERNET BILL PAYMENT MASTERCARD ROGERS BANK",
+            "PAYMENT THANK YOU",
+            "GROCERY STORE"
+        ],
+        "Amount": [-1550.28, 1550.28, -50.00],
+        "Account": ["simplii", "rogers_cc", "rogers_cc"]
+    })
+    # Even if LLM left suggested_filter='No' on one of the transfer legs, mark_paired_transfers pairs and filters both
+    mapping = {
+        "INTERNET BILL PAYMENT MASTERCARD ROGERS BANK": {
+            "category": "Financial: Financial",
+            "categorization_explanation": "Bill payment",
+            "flag": "",
+            "suggested_filter": "No",
+            "filter_reason": ""
+        },
+        "PAYMENT THANK YOU": {
+            "category": "Financial: Financial",
+            "categorization_explanation": "CC payment",
+            "flag": "",
+            "suggested_filter": "Yes",
+            "filter_reason": "Credit Card Payment"
+        },
+        "GROCERY STORE": {
+            "category": "Food & Dining: Groceries",
+            "categorization_explanation": "Groceries",
+            "flag": "",
+            "suggested_filter": "No",
+            "filter_reason": ""
+        }
+    }
+    out = format_output(df, mapping)
+    simplii_leg = out.filter(pl.col("Account") == "simplii")
+    rogers_leg = out.filter(pl.col("Transaction Details") == "PAYMENT THANK YOU")
+    grocery_row = out.filter(pl.col("Transaction Details") == "GROCERY STORE")
+
+    assert simplii_leg["Suggested Filter"][0] == "Yes"
+    assert "Matched Transfer (simplii <-> rogers_cc)" in simplii_leg["Filter Reason"][0]
+    assert rogers_leg["Suggested Filter"][0] == "Yes"
+    assert rogers_leg["Filter Reason"][0] == "Credit Card Payment"
+    assert grocery_row["Suggested Filter"][0] == "No"
+
 
 
 

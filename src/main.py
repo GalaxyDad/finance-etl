@@ -8,7 +8,18 @@ import uuid
 import glob
 import subprocess
 import shutil
-from src.etl import process_bank_data, call_gemini_categorization, format_output, validate_pipeline, normalize_merchant_name, load_merchant_cache, load_allowed_categories, _ci_glob
+from src.etl import (
+    process_bank_data,
+    call_gemini_categorization,
+    format_output,
+    validate_pipeline,
+    normalize_merchant_name,
+    load_merchant_cache,
+    load_allowed_categories,
+    filter_since_last_register,
+    get_last_parse_report,
+    _ci_glob
+)
 from src.amazon import AmazonProcessor
 import json
 
@@ -95,6 +106,39 @@ def copy_to_macos_clipboard(output_df: pl.DataFrame, logger: logging.Logger):
     except Exception as e:
         logger.warning(f"Could not copy output to clipboard via pbcopy: {e}")
 
+def log_review_digest(output_df: pl.DataFrame, logger: logging.Logger):
+    """Log an actionable pre-paste digest highlighting unexpanded Amazon rows, uncertain flags, and top soft-filtered expenses."""
+    if len(output_df) == 0:
+        return
+    logger.info("=== PRE-PASTE REVIEW DIGEST ===")
+    unexpanded_amzn = output_df.filter(
+        pl.col("Transaction Details").fill_null("").str.to_lowercase().str.contains("amzn|amazon")
+        & ~pl.col("Transaction Details").fill_null("").str.to_lowercase().str.contains("prime member|kindle")
+    )
+    if len(unexpanded_amzn) > 0:
+        logger.warning(f"  [!] {len(unexpanded_amzn)} unexpanded Amazon charge(s) (Order History.csv may need refreshing):")
+        for r in unexpanded_amzn.head(10).iter_rows(named=True):
+            logger.warning(f"      {r['Date']} | ${r['Amount']:.2f} | {r['Transaction Details']} ({r['Account']})")
+    else:
+        logger.info("  [OK] All non-subscription Amazon charges expanded cleanly.")
+
+    uncertain = output_df.filter(pl.col("LLM Categorization Flag").fill_null("") != "")
+    if len(uncertain) > 0:
+        logger.info(f"  [?] {len(uncertain)} transaction(s) flagged by Gemini for review:")
+        for r in uncertain.head(10).iter_rows(named=True):
+            logger.info(f"      {r['Date']} | ${r['Amount']:.2f} | {r['Transaction Details']} -> {r['Category']} [{r['LLM Categorization Flag']}]")
+
+    soft_filtered_items = output_df.filter(
+        (pl.col("Suggested Filter") == "Yes")
+        & (pl.col("Amount") >= 25.0)
+        & ~pl.col("Filter Reason").fill_null("").str.to_lowercase().str.contains("payment|transfer|refunded item")
+    ).sort("Amount", descending=True)
+    if len(soft_filtered_items) > 0:
+        logger.info(f"  [~] Top soft-filtered personal expense(s) >= $25 ({len(soft_filtered_items)} total):")
+        for r in soft_filtered_items.head(10).iter_rows(named=True):
+            logger.info(f"      {r['Date']} | ${r['Amount']:.2f} | {r['Transaction Details']} [{r['Filter Reason']}]")
+    logger.info("===============================")
+
 def main():
     parser = argparse.ArgumentParser(description="Finance ETL Pipeline")
     parser.add_argument("--dry-run", action="store_true", help="Run extraction without calling Gemini or exporting data")
@@ -103,6 +147,7 @@ def main():
     parser.add_argument("--date-from", type=str, help="Filter transactions starting from this date (YYYY-MM-DD)")
     parser.add_argument("--date-to", type=str, help="Filter transactions up to this date (YYYY-MM-DD)")
     parser.add_argument("--since-last-register", action="store_true", help="Automatically filter transactions after the latest date in Mike Transaction Register.csv")
+    parser.add_argument("--lookback-days", type=int, default=0, help="Settlement lookback days prior to max register date when using --since-last-register (anti-joined against register)")
     parser.add_argument("--no-clipboard", action="store_true", help="Skip copying headerless TSV output to the system clipboard")
     parser.add_argument("--archive-raw", action="store_true", help="Move processed CSVs from data/raw/ into data/raw/archive/<timestamp>/ after a successful run")
     parser.add_argument("--abort-on-validation-failure", action="store_true", help="Abort export if pipeline validation fails")
@@ -124,8 +169,8 @@ def main():
     max_reg_date = run_preflight_checks(raw_dir, reference_dir, raw_df, logger)
     
     if args.since_last_register and not args.date_from and max_reg_date is not None:
-        raw_df = raw_df.filter(pl.col("Date") > pl.lit(max_reg_date).str.strptime(pl.Date, "%Y-%m-%d"))
-        logger.info(f"Applied --since-last-register filter (> {max_reg_date}). Rows remaining: {len(raw_df)}")
+        raw_df = filter_since_last_register(raw_df, reference_dir, max_reg_date, lookback_days=args.lookback_days)
+        logger.info(f"Applied --since-last-register filter (register-aware cutoff: {max_reg_date}, lookback={args.lookback_days}d). Rows remaining: {len(raw_df)}")
     elif not args.date_from and not args.since_last_register and max_reg_date is not None and str(raw_df["Date"].min()) <= max_reg_date:
         logger.warning(
             f"Raw data contains transactions on or before the last register date ({max_reg_date}). "
@@ -221,7 +266,15 @@ def main():
 
     logger.info(f"Found {len(unique_merchants)} unique merchants. Calling Gemini for categorization...")
     
-    mapping = call_gemini_categorization(unique_merchants, reference_dir, personal_items_profile, personal_keywords, exclusion_keywords, category_hints)
+    mapping = call_gemini_categorization(
+        unique_merchants,
+        reference_dir,
+        personal_items_profile,
+        personal_keywords,
+        exclusion_keywords,
+        category_hints,
+        transactions_df=df
+    )
     
     logger.info("Formatting output...")
     output_df = format_output(df, mapping)
@@ -270,6 +323,8 @@ def main():
     for row in account_counts.iter_rows(named=True):
         logger.info(f"  {row['Account']}: {row['count']} rows, Net Total: ${row['total']:.2f}")
     logger.info("========================")
+    
+    log_review_digest(output_df, logger)
         
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     unique_id = uuid.uuid4().hex[:8]
@@ -312,13 +367,18 @@ def main():
         logger.info(f"Cleaned up {len(files_to_delete)} old output file(s) in {processed_dir}.")
 
     if args.archive_raw:
-        archive_dir = os.path.join(raw_dir, "archive", timestamp)
-        raw_csvs = _ci_glob(raw_dir, "*.csv")
-        if raw_csvs:
+        parse_report = get_last_parse_report()
+        parsed_csvs = parse_report.get("parsed_files", [])
+        failed_csvs = parse_report.get("failed_files", [])
+        if not is_valid or failed_csvs:
+            logger.warning("Skipping --archive-raw because pipeline validation or file parsing reported issues.")
+        elif parsed_csvs:
+            archive_dir = os.path.join(raw_dir, "archive", timestamp)
             os.makedirs(archive_dir, exist_ok=True)
-            for f in raw_csvs:
-                shutil.move(f, os.path.join(archive_dir, os.path.basename(f)))
-            logger.info(f"Archived {len(raw_csvs)} raw CSV file(s) to {archive_dir}.")
+            for f in parsed_csvs:
+                if os.path.exists(f):
+                    shutil.move(f, os.path.join(archive_dir, os.path.basename(f)))
+            logger.info(f"Archived {len(parsed_csvs)} successfully processed raw CSV file(s) to {archive_dir}.")
 
 if __name__ == "__main__":
     main()

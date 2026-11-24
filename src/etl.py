@@ -1,4 +1,5 @@
 import os
+import csv
 import glob
 import polars as pl
 from google import genai
@@ -8,12 +9,27 @@ import logging
 import re
 import time
 import hashlib
+from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from src.amazon import AmazonProcessor
 
 load_dotenv()
 
 logger = logging.getLogger(__name__)
+
+_LAST_PARSE_REPORT = {
+    "parsed_files": [],
+    "skipped_files": [],
+    "failed_files": []
+}
+
+def get_last_parse_report() -> dict:
+    """Return a copy of the most recent process_bank_data file parsing report."""
+    return {
+        "parsed_files": list(_LAST_PARSE_REPORT["parsed_files"]),
+        "skipped_files": list(_LAST_PARSE_REPORT["skipped_files"]),
+        "failed_files": list(_LAST_PARSE_REPORT["failed_files"])
+    }
 
 def check_and_update_keywords_hash(reference_dir: str, personal_keywords: list[str] = None, exclusion_keywords: list[str] = None, category_hints: list[str] = None) -> bool:
     """
@@ -56,11 +72,17 @@ def check_and_update_keywords_hash(reference_dir: str, personal_keywords: list[s
 class BankParser:
     file_pattern: str
     
+    def can_parse_headers(self, headers: set[str]) -> bool:
+        return False
+    
     def parse(self, filepath: str) -> pl.DataFrame:
         raise NotImplementedError
 
 class RogersParser(BankParser):
     file_pattern = 'rogers_transactions*.csv'
+    
+    def can_parse_headers(self, headers: set[str]) -> bool:
+        return "date" in headers and "amount" in headers and ("merchant name" in headers or "details" in headers) and ("activity status" in headers or "reference number" in headers)
     
     def parse(self, filepath: str) -> pl.DataFrame:
         df = pl.read_csv(filepath, null_values=[""], infer_schema_length=0)
@@ -85,6 +107,8 @@ class RogersParser(BankParser):
         elif "Merchant Name" in df.columns:
             df = df.rename({"Merchant Name": "Transaction Details"})
             
+        df = df.with_columns(pl.col("Transaction Details").str.strip_chars().alias("Transaction Details"))
+            
         if "Reference Number" in df.columns:
             df = df.with_columns(pl.col("Reference Number").str.strip_chars('"').alias("Reference Number"))
         else:
@@ -94,6 +118,9 @@ class RogersParser(BankParser):
 
 class SimpliiParser(BankParser):
     file_pattern = 'simplii*.csv'
+    
+    def can_parse_headers(self, headers: set[str]) -> bool:
+        return {"date", "transaction details", "funds out", "funds in"}.issubset(headers)
     
     def parse(self, filepath: str) -> pl.DataFrame:
         df = pl.read_csv(filepath, null_values=[""], infer_schema_length=0)
@@ -109,6 +136,7 @@ class SimpliiParser(BankParser):
         )
         df = df.drop_nulls(subset=['Date'])
         df = df.with_columns(
+            pl.col('Transaction Details').str.strip_chars().alias('Transaction Details'),
             (pl.col('Funds In') - pl.col('Funds Out')).alias('Amount'),
             pl.lit('simplii').alias('Account'),
             pl.lit(None, dtype=pl.Utf8).alias('Reference Number')
@@ -138,6 +166,7 @@ class CIBCParser(BankParser):
         )
         df = df.drop_nulls(subset=['Date'])
         df = df.with_columns(
+            pl.col('Transaction Details').str.strip_chars().alias('Transaction Details'),
             (pl.col('Credit') - pl.col('Debit')).alias('Amount'),
             pl.lit('cibc').alias('Account'),
             pl.lit(None, dtype=pl.Utf8).alias('Reference Number')
@@ -146,6 +175,9 @@ class CIBCParser(BankParser):
 
 class WSActivitiesParser(BankParser):
     file_pattern = 'chequing-activities*.csv'
+    
+    def can_parse_headers(self, headers: set[str]) -> bool:
+        return {"transaction_date", "transaction_type", "transaction_sub_type", "payee", "amount"}.issubset(headers)
     
     def parse(self, filepath: str) -> pl.DataFrame:
         df = pl.read_csv(filepath, null_values=[""], infer_schema_length=0)
@@ -170,6 +202,7 @@ class WSActivitiesParser(BankParser):
             .when(pl.col('transaction_sub_type').is_not_null() & (pl.col('transaction_sub_type') != ""))
             .then(pl.col('transaction_type') + pl.lit(" - ") + pl.col('transaction_sub_type'))
             .otherwise(pl.col('transaction_type'))
+            .str.strip_chars()
             .alias('Transaction Details'),
             pl.col('amount').str.replace_all(r'[\$,]', '').cast(pl.Float64, strict=False).alias('Amount'),
             pl.lit(None, dtype=pl.Utf8).alias('Reference Number')
@@ -179,6 +212,9 @@ class WSActivitiesParser(BankParser):
 
 class WSCreditParser(BankParser):
     file_pattern = 'credit-card-activities*.csv'
+    
+    def can_parse_headers(self, headers: set[str]) -> bool:
+        return {"transaction_date", "transaction_type", "merchant", "amount"}.issubset(headers) and "payee" not in headers
     
     def parse(self, filepath: str) -> pl.DataFrame:
         df = pl.read_csv(filepath, null_values=[""], infer_schema_length=0)
@@ -198,7 +234,7 @@ class WSCreditParser(BankParser):
                 pl.col('transaction_date').str.strptime(pl.Date, "%Y/%m/%d", strict=False)
             ]).alias('Date'),
             pl.lit('wealthsimple_credit').alias('Account'),
-            pl.when(pl.col('merchant').is_null() | (pl.col('merchant') == "")).then(pl.col('transaction_type')).otherwise(pl.col('merchant')).alias('Transaction Details'),
+            pl.when(pl.col('merchant').is_null() | (pl.col('merchant') == "")).then(pl.col('transaction_type')).otherwise(pl.col('merchant')).str.strip_chars().alias('Transaction Details'),
             pl.col('amount').str.replace_all(r'[\$,]', '').cast(pl.Float64, strict=False).alias('Amount'),
             pl.lit(None, dtype=pl.Utf8).alias('Reference Number')
         )
@@ -226,28 +262,60 @@ def _ci_glob(directory: str, pattern: str) -> list[str]:
     )
 
 
+def _detect_parser_by_headers(filepath: str) -> BankParser | None:
+    """Inspect the first row of an unrecognized CSV file to auto-detect a matching BankParser."""
+    try:
+        with open(filepath, 'r', encoding='utf-8', errors='replace') as f:
+            reader = csv.reader(f)
+            first_row = next(reader, None)
+        if not first_row:
+            return None
+        headers = {col.strip().lstrip('\ufeff').lower() for col in first_row if col}
+        for parser in BANK_PARSERS:
+            if parser.can_parse_headers(headers):
+                return parser
+    except Exception:
+        pass
+    return None
+
+
 def process_bank_data(raw_dir):
     dfs = []
     matched_files = set()
+    _LAST_PARSE_REPORT["parsed_files"] = []
+    _LAST_PARSE_REPORT["skipped_files"] = []
+    _LAST_PARSE_REPORT["failed_files"] = []
+    
+    def _parse_and_collect(filepath: str, parser: BankParser):
+        try:
+            df = parser.parse(filepath)
+            _LAST_PARSE_REPORT["parsed_files"].append(filepath)
+            if len(df) > 0:
+                df = df.sort(["Date", "Transaction Details", "Amount", "Account"])
+                df = df.with_columns(
+                    pl.col("Date").cum_count().over(["Date", "Transaction Details", "Amount", "Account"]).alias("_occur_idx")
+                )
+                dfs.append(df)
+        except Exception as e:
+            _LAST_PARSE_REPORT["failed_files"].append(filepath)
+            logger.error(f"Error parsing file {filepath} with {parser.__class__.__name__}: {e}")
     
     for parser in BANK_PARSERS:
         files = _ci_glob(raw_dir, parser.file_pattern)
         for f in files:
             matched_files.add(f)
-            try:
-                df = parser.parse(f)
-                if len(df) > 0:
-                    df = df.sort(["Date", "Transaction Details", "Amount", "Account"])
-                    df = df.with_columns(
-                        pl.col("Date").cum_count().over(["Date", "Transaction Details", "Amount", "Account"]).alias("_occur_idx")
-                    )
-                    dfs.append(df)
-            except Exception as e:
-                logger.error(f"Error parsing file {f} with {parser.__class__.__name__}: {e}")
+            _parse_and_collect(f, parser)
                 
     for f in _ci_glob(raw_dir, "*.csv"):
         if f not in matched_files:
-            logger.warning(f"Unrecognized CSV file in {raw_dir} skipped (no matching parser): {os.path.basename(f)}")
+            detected_parser = _detect_parser_by_headers(f)
+            if detected_parser is not None:
+                matched_files.add(f)
+                logger.info(f"Auto-detected {detected_parser.__class__.__name__} by header signature for {os.path.basename(f)}")
+                _parse_and_collect(f, detected_parser)
+            else:
+                _LAST_PARSE_REPORT["skipped_files"].append(f)
+                logger.warning(f"Unrecognized CSV file in {raw_dir} skipped (no matching parser): {os.path.basename(f)}")
                 
     if not dfs:
         return pl.DataFrame(schema={"Date": pl.Date, "Transaction Details": pl.Utf8, "Amount": pl.Float64, "Account": pl.Utf8})
@@ -276,6 +344,72 @@ def process_bank_data(raw_dir):
     return final_df.select(["Date", "Transaction Details", "Amount", "Account"])
 
 
+def filter_since_last_register(df: pl.DataFrame, reference_dir: str, max_reg_date: str, lookback_days: int = 0) -> pl.DataFrame:
+    """
+    Filter transactions since the last reconciled register date while performing a register-aware
+    anti-join on the boundary/lookback window [max_reg_date - lookback_days, max_reg_date] so
+    late-posting transactions (previously PENDING on or before max_reg_date) are not dropped.
+    """
+    if len(df) == 0 or not max_reg_date:
+        return df
+    max_dt = datetime.strptime(max_reg_date, "%Y-%m-%d").date()
+    cutoff_dt = max_dt - timedelta(days=max(0, lookback_days))
+    
+    after_df = df.filter(pl.col("Date") > max_dt)
+    overlap_df = df.filter((pl.col("Date") >= cutoff_dt) & (pl.col("Date") <= max_dt))
+    if len(overlap_df) == 0:
+        return after_df
+        
+    reg_path = os.path.join(reference_dir, "Jenn Mike Finance Tracker - Mike Transaction Register.csv")
+    if not os.path.exists(reg_path):
+        return after_df
+        
+    try:
+        reg_df = pl.read_csv(reg_path, null_values=[""], infer_schema_length=0)
+        reg_df = reg_df.rename({col: col.strip().lstrip('\ufeff') for col in reg_df.columns})
+        reg_df = reg_df.with_columns(
+            pl.coalesce([
+                pl.col("Date").str.strptime(pl.Date, "%Y-%m-%d", strict=False),
+                pl.col("Date").str.strptime(pl.Date, "%m/%d/%Y", strict=False),
+                pl.col("Date").str.strptime(pl.Date, "%Y/%m/%d", strict=False)
+            ]).alias("Date"),
+            pl.col("Amount").str.replace_all(r'[\$,]', '').cast(pl.Float64, strict=False).alias("Amount")
+        ).drop_nulls(subset=["Date", "Amount"])
+        
+        reg_window = reg_df.filter((pl.col("Date") >= cutoff_dt) & (pl.col("Date") <= max_dt))
+        if len(reg_window) == 0:
+            return pl.concat([overlap_df, after_df])
+            
+        def _with_match_keys(frame: pl.DataFrame) -> pl.DataFrame:
+            return frame.with_columns(
+                pl.col("Amount").abs().round(2).alias("_key_amt"),
+                pl.col("Transaction Details").fill_null("").map_elements(normalize_merchant_name, return_dtype=pl.Utf8).alias("_key_merch")
+            ).with_columns(
+                pl.col("Date").cum_count().over(["Date", "_key_amt", "_key_merch"]).alias("_occur_idx")
+            )
+            
+        prep_overlap = _with_match_keys(overlap_df)
+        prep_reg = _with_match_keys(reg_window)
+        
+        # First anti-join on exact (Date, abs(Amount), normalized_merchant, occurrence_index)
+        unmatched = prep_overlap.join(
+            prep_reg, on=["Date", "_key_amt", "_key_merch", "_occur_idx"], how="anti"
+        )
+        # Also filter out boundary rows on max_dt that match (Date, _key_amt) in the register (e.g., edited descriptions)
+        reg_date_amts = prep_reg.select(["Date", "_key_amt"]).unique()
+        unmatched_boundary = unmatched.filter(pl.col("Date") < max_dt)
+        unmatched_on_max = unmatched.filter(pl.col("Date") == max_dt).join(
+            reg_date_amts, on=["Date", "_key_amt"], how="anti"
+        )
+        kept_overlap = pl.concat([unmatched_boundary, unmatched_on_max]).select(df.columns)
+        if len(kept_overlap) > 0:
+            logger.info(f"Recovered {len(kept_overlap)} unreconciled boundary/late-posted transaction(s) on or before {max_reg_date}.")
+        return pl.concat([kept_overlap, after_df])
+    except Exception as e:
+        logger.warning(f"Fallback to strict date filter in filter_since_last_register: {e}")
+        return after_df
+
+
 def normalize_merchant_name(name: str) -> str:
     """Normalize merchant name to reduce API calls by stripping unique hashes and extra spaces."""
     if not isinstance(name, str) or not name:
@@ -286,10 +420,13 @@ def normalize_merchant_name(name: str) -> str:
     name = re.sub(r'\(EXECUTED AT \d{4}-\d{2}-\d{2}\)', '', name)
     # Strip eBay order IDs: e.g. "eBay O*20-14037-34102"
     name = re.sub(r'\bO\*\d{2}-\d{5}-\d{5}\b', '', name)
-    # Strip Amazon/merchant order hashes: e.g. "*7U9I78QL3"
-    name = re.sub(r'\*[A-Z0-9]{6,15}\b', '', name)
+    # Strip Amazon/merchant order hashes containing at least one digit: e.g. "*7U9I78QL3"
+    # Preserves pure-alphabetic merchant names after asterisks like "SQ *BREATHE" or "GOOGLE *YOUTUBEPREMIUM"
+    name = re.sub(r'\*(?=[A-Z0-9]*\d)[A-Z0-9]{6,15}\b', '', name)
     # Strip # store IDs with optional spaces, 1-8 alphanumeric chars, and optional register codes like Q04
     name = re.sub(r'#\s*[A-Z0-9]{1,8}(?:\s+Q\d{2})?\b', '', name)
+    # Strip prefixed store codes like W1128 or T-2258 even when followed by city/province (e.g. "COSTCO WHOLESALE W1128 OSHAWA, ON")
+    name = re.sub(r'\s+(?:F|W|T-)\d{3,8}(?:\s+Q\d{2})?\b', '', name)
     name = name.strip()
     # Strip trailing store numbers (3-8 digits at end, optionally prefixed with F, W, or T-, and optional Q\d{2})
     name = re.sub(r'\s+(?:F|W|T-)?\d{3,8}(?:\s+Q\d{2})?$', '', name)
@@ -298,12 +435,29 @@ def normalize_merchant_name(name: str) -> str:
     return name
 
 
-def load_merchant_cache(reference_dir: str) -> dict:
+def load_merchant_cache(reference_dir: str, allowed_categories: list[str] = None) -> dict:
     cache_path = os.path.join(reference_dir, 'merchant_cache.json')
     if os.path.exists(cache_path):
         try:
             with open(cache_path, 'r') as f:
-                return json.load(f)
+                raw_cache = json.load(f)
+            if not isinstance(raw_cache, dict):
+                return {}
+            allowed_set = set(allowed_categories) if allowed_categories else None
+            cleaned_cache = {}
+            for k, v in raw_cache.items():
+                if not isinstance(v, dict):
+                    continue
+                cat = (v.get("category") or "").strip()
+                if not cat or cat.upper() == "UNCATEGORIZED":
+                    continue
+                if allowed_set and len(allowed_set) > 10 and cat not in allowed_set:
+                    continue
+                cleaned_cache[k] = v
+                norm_k = normalize_merchant_name(k)
+                if norm_k and norm_k not in cleaned_cache:
+                    cleaned_cache[norm_k] = v
+            return cleaned_cache
         except Exception as e:
             logger.warning(f"Error reading cache: {e}")
     return {}
@@ -322,13 +476,105 @@ def load_allowed_categories(reference_dir: str) -> list[str]:
     return categories
 
 
-def call_gemini_categorization(unique_merchants, reference_dir, personal_items_profile=None, personal_keywords=None, exclusion_keywords=None, category_hints=None):
+def select_relevant_history(reg_df: pl.DataFrame, chunk_merchants: list[str] = None, limit: int = 100) -> list[dict]:
+    """
+    Build clean, deduplicated few-shot historical examples from Mike Transaction Register,
+    filtering out unexpanded 'AMZN Mktp' hash noise and ranking by token similarity to chunk_merchants.
+    """
+    if reg_df is None or len(reg_df) == 0 or 'Transaction Details' not in reg_df.columns or 'Category' not in reg_df.columns:
+        return []
+    clean_df = (
+        reg_df.select(['Transaction Details', 'Category'])
+        .drop_nulls()
+        .filter(
+            ~pl.col('Transaction Details').str.strip_chars().str.to_lowercase().str.starts_with('amzn mktp')
+        )
+        .with_columns(
+            pl.col('Transaction Details').map_elements(normalize_merchant_name, return_dtype=pl.Utf8).alias('_norm')
+        )
+        .filter(pl.col('_norm') != "")
+        .unique(subset=['_norm', 'Category'], maintain_order=True)
+    )
+    if len(clean_df) == 0:
+        return []
+        
+    records = clean_df.to_dicts()
+    if len(records) > limit and not chunk_merchants:
+        sampled_df = clean_df.sample(limit, seed=42)
+        return [{"merchant": r["Transaction Details"], "category": r["Category"]} for r in sampled_df.iter_rows(named=True)]
+        
+    chunk_tokens = {
+        tok for m in (chunk_merchants or [])
+        for tok in re.split(r'[^A-Z0-9]+', normalize_merchant_name(m))
+        if len(tok) >= 3
+    }
+    
+    # Deterministic shuffle first (seed=42) for reproducible tie-breaking, then stable sort by token overlap
+    rng = random.Random(42)
+    shuffled = list(records)
+    rng.shuffle(shuffled)
+    
+    if chunk_tokens:
+        def _overlap_score(rec: dict) -> int:
+            rec_tokens = {tok for tok in re.split(r'[^A-Z0-9]+', rec.get("_norm", "")) if len(tok) >= 3}
+            return len(rec_tokens & chunk_tokens)
+        shuffled.sort(key=_overlap_score, reverse=True)
+        
+    return [{"merchant": r["Transaction Details"], "category": r["Category"]} for r in shuffled[:limit]]
+
+
+def _build_merchant_context_summary(transactions_df: pl.DataFrame, chunk_merchants: list[str]) -> list[dict]:
+    """Build aggregated transaction metadata (direction, typical amount, accounts, Amazon item flag) for a chunk."""
+    if transactions_df is None or len(transactions_df) == 0:
+        return []
+    chunk_set = set(chunk_merchants)
+    df_with_norm = transactions_df.with_columns(
+        pl.col("Transaction Details").fill_null("").map_elements(normalize_merchant_name, return_dtype=pl.Utf8).alias("_norm"),
+        (pl.col("Note").fill_null("").str.to_lowercase().str.contains("amazon") if "Note" in transactions_df.columns else pl.lit(False)).alias("_is_amzn")
+    ).filter(pl.col("_norm").is_in(chunk_set))
+    
+    if len(df_with_norm) == 0:
+        return []
+        
+    grouped = df_with_norm.group_by("_norm").agg([
+        pl.col("Amount").mean().alias("avg_amt"),
+        pl.col("Account").unique().sort().alias("accounts"),
+        pl.col("_is_amzn").any().alias("is_amazon_item")
+    ]).sort("_norm")
+    
+    summary = []
+    for row in grouped.iter_rows(named=True):
+        avg_amt = row["avg_amt"] or 0.0
+        summary.append({
+            "merchant": row["_norm"],
+            "direction": "expense" if avg_amt < 0 else "credit_or_income",
+            "typical_amount": round(abs(float(avg_amt)), 2),
+            "accounts": row["accounts"],
+            "is_amazon_item": bool(row["is_amazon_item"])
+        })
+    return summary
+
+
+def call_gemini_categorization(
+    unique_merchants,
+    reference_dir,
+    personal_items_profile=None,
+    personal_keywords=None,
+    exclusion_keywords=None,
+    category_hints=None,
+    transactions_df: pl.DataFrame = None,
+    strict_categories: bool = False
+):
     client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
     
-    # 0. Load Cache (check keywords hash for cache invalidation)
+    # 0. Load Allowed Categories & Cache (check keywords hash for cache invalidation)
+    categories = load_allowed_categories(reference_dir)
+    allowed_set = set(categories)
+    enforce_taxonomy = strict_categories or len(allowed_set) > 10
+    
     check_and_update_keywords_hash(reference_dir, personal_keywords, exclusion_keywords, category_hints)
     cache_path = os.path.join(reference_dir, 'merchant_cache.json')
-    merchant_cache = load_merchant_cache(reference_dir)
+    merchant_cache = load_merchant_cache(reference_dir, allowed_categories=categories if enforce_taxonomy else None)
             
     # Filter out already cached merchants using normalized names
     uncached_normalized = set()
@@ -350,42 +596,30 @@ def call_gemini_categorization(unique_merchants, reference_dir, personal_items_p
         result_mapping = {m: merchant_cache[norm] for m, norm in original_to_normalized.items() if norm in merchant_cache}
         logger.info(f"Cache: {cache_hits} hits, 0 new lookups, {len(unique_merchants)} total merchants")
         return result_mapping
-    
-    # 1. Read Allowed Categories
-    categories = load_allowed_categories(reference_dir)
         
-    # 2. Read Historical Register Context
-    history_context = []
+    # 1. Read Historical Register DataFrame
+    reg_df = None
     reg_path = os.path.join(reference_dir, 'Jenn Mike Finance Tracker - Mike Transaction Register.csv')
     if os.path.exists(reg_path):
         try:
             reg_df = pl.read_csv(reg_path, ignore_errors=True)
-            if len(reg_df) > 0 and 'Transaction Details' in reg_df.columns and 'Category' in reg_df.columns:
-                deduped_reg = reg_df.select(['Transaction Details', 'Category']).drop_nulls().unique(
-                    subset=['Transaction Details', 'Category'], maintain_order=True
-                )
-                if len(deduped_reg) > 0:
-                    sampled = deduped_reg.sample(min(100, len(deduped_reg)), seed=42)
-                    for row in sampled.iter_rows(named=True):
-                        merchant = row.get('Transaction Details')
-                        cat = row.get('Category')
-                        if merchant and cat:
-                            history_context.append({"merchant": merchant, "category": cat})
         except Exception as e:
             logger.warning(f"Error reading register: {e}")
-            pass
 
     config = {
         "response_mime_type": "application/json",
-        # "thinking_level": "LOW" # SDK throws Unknown field error
     }
     
     models_to_try = ['gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-1.5-flash']
-    current_model_idx = 0
+    rate_limited_models = set()
 
     chunk_size = 50
     for i in range(0, len(uncached_merchants), chunk_size):
         chunk = uncached_merchants[i:i + chunk_size]
+        history_context = select_relevant_history(reg_df, chunk_merchants=chunk, limit=100)
+        merchant_context = _build_merchant_context_summary(transactions_df, chunk)
+        context_block = f"\n        Merchant Transaction Context (Direction, Typical Amount, Accounts):\n        {json.dumps(merchant_context)}\n" if merchant_context else ""
+        
         prompt = f"""
         Categorize the following list of bank transaction merchants.
         
@@ -412,7 +646,7 @@ def call_gemini_categorization(unique_merchants, reference_dir, personal_items_p
         {json.dumps(personal_keywords) if personal_keywords else "[]"}
 
         Personal Filtering Exclusions (NEVER soft filter these):
-        {json.dumps(exclusion_keywords) if exclusion_keywords else "[]"}
+        {json.dumps(exclusion_keywords) if exclusion_keywords else "[]"}{context_block}
         
         Merchants to categorize:
         {json.dumps(chunk)}
@@ -420,6 +654,12 @@ def call_gemini_categorization(unique_merchants, reference_dir, personal_items_p
         
         max_retries = 3
         backoff_times = [2, 4, 8]
+        
+        # Start each chunk at the highest-priority model that hasn't hit a 429 quota limit
+        current_model_idx = next(
+            (idx for idx, m in enumerate(models_to_try) if m not in rate_limited_models),
+            0
+        )
         
         chunk_success = False
         while current_model_idx < len(models_to_try) and not chunk_success:
@@ -458,10 +698,20 @@ def call_gemini_categorization(unique_merchants, reference_dir, personal_items_p
                                 if m_name:
                                     raw_mappings[m_name] = item
                     
-                    new_mappings = {
-                        k: v for k, v in raw_mappings.items()
-                        if isinstance(v, dict) and "category" in v
-                    }
+                    new_mappings = {}
+                    for k, v in raw_mappings.items():
+                        if not isinstance(v, dict) or "category" not in v:
+                            continue
+                        cat = (v.get("category") or "").strip()
+                        if not cat or cat.upper() == "UNCATEGORIZED":
+                            continue
+                        if enforce_taxonomy and cat not in allowed_set:
+                            logger.warning(f"Rejecting invalid category '{cat}' for merchant '{k}' (not in Allowed Categories).")
+                            continue
+                        new_mappings[k] = v
+                        norm_k = normalize_merchant_name(k)
+                        if norm_k:
+                            new_mappings[norm_k] = v
                     
                     merchant_cache.update(new_mappings)
                     try:
@@ -476,6 +726,7 @@ def call_gemini_categorization(unique_merchants, reference_dir, personal_items_p
                     last_error = e
                     if getattr(e, "code", None) == 429 or "429" in str(e) or "ResourceExhausted" in str(e) or "Quota" in str(e):
                         is_429 = True
+                        rate_limited_models.add(current_model)
                         logger.warning(f"Rate limited (429) on {current_model} for chunk {i}: {e}.")
                         break
                     
@@ -499,9 +750,67 @@ def call_gemini_categorization(unique_merchants, reference_dir, personal_items_p
         norm = original_to_normalized[m]
         if norm in merchant_cache:
             result_mapping[m] = merchant_cache[norm]
+        elif m in merchant_cache:
+            result_mapping[m] = merchant_cache[m]
             
     logger.info(f"Cache: {cache_hits} hits, {len(uncached_normalized)} new lookups, {len(unique_merchants)} total merchants")
     return result_mapping
+
+
+def mark_paired_transfers(df: pl.DataFrame) -> pl.DataFrame:
+    """
+    Deterministically detect and pair opposite-sign cross-account transfers or credit card
+    payments within a 3-day settlement window, setting Suggested Filter = 'Yes' on both legs.
+    """
+    if len(df) < 2 or not {"Date", "Amount", "Account", "Transaction Details"}.issubset(set(df.columns)):
+        return df
+        
+    transfer_keywords = (
+        "payment", "transfer", "mastercard", "rogers bank", "cibc", "e-transfer", "trfout", "obp_out"
+    )
+    rows = df.with_row_index("_row_id").to_dicts()
+    paired_reasons = {}
+    
+    for idx_a, r1 in enumerate(rows):
+        id1 = r1["_row_id"]
+        if id1 in paired_reasons:
+            continue
+        amt1 = r1.get("Amount")
+        dt1 = r1.get("Date")
+        acc1 = r1.get("Account")
+        if amt1 is None or dt1 is None or amt1 == 0:
+            continue
+            
+        for r2 in rows[idx_a + 1:]:
+            id2 = r2["_row_id"]
+            if id2 in paired_reasons or r2.get("Account") == acc1:
+                continue
+            amt2 = r2.get("Amount")
+            dt2 = r2.get("Date")
+            if amt2 is None or dt2 is None:
+                continue
+            if abs(amt1 + amt2) < 0.01 and abs((dt1 - dt2).days) <= 3:
+                d1 = (r1.get("Transaction Details") or "").lower()
+                d2 = (r2.get("Transaction Details") or "").lower()
+                c1 = (r1.get("Category") or "").lower()
+                c2 = (r2.get("Category") or "").lower()
+                if any(kw in d1 or kw in d2 or kw in c1 or kw in c2 for kw in transfer_keywords):
+                    paired_reasons[id1] = f"Matched Transfer ({acc1} <-> {r2.get('Account')})"
+                    paired_reasons[id2] = f"Matched Transfer ({r2.get('Account')} <-> {acc1})"
+                    break
+                    
+    if not paired_reasons:
+        return df
+        
+    updated_rows = []
+    for r in rows:
+        rid = r.pop("_row_id")
+        if rid in paired_reasons:
+            r["Suggested Filter"] = "Yes"
+            if not r.get("Filter Reason"):
+                r["Filter Reason"] = paired_reasons[rid]
+        updated_rows.append(r)
+    return pl.DataFrame(updated_rows, schema=df.schema)
 
 
 def format_output(df, mapping):
@@ -564,6 +873,9 @@ def format_output(df, mapping):
         pl.when(null_cat_mask).then(pl.lit("UNCATEGORIZED")).otherwise(pl.col("Category")).alias("Category"),
         pl.when(null_cat_mask).then(pl.lit("LLM Failure")).otherwise(pl.col("LLM Categorization Flag")).alias("LLM Categorization Flag")
     )
+    
+    # Deterministically pair offsetting cross-account transfers/payments within 3 days
+    df = mark_paired_transfers(df)
     
     # Sort chronologically by Date, then alphabetically by Account
     df = df.sort(["Date", "Account"])

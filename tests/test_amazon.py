@@ -162,3 +162,104 @@ def test_amazon_processor_profile_cutoff_and_note_matching(mock_data_dir):
     assert "Unreconciled Future Order" not in profile
 
 
+def test_amazon_refund_deduplication_and_partial_refund_handling(mock_data_dir):
+    ref_dir = mock_data_dir['reference_dir']
+
+    orders_data = """ASIN,Order ID,Ship Date,Total Amount,Product Name,Original Quantity,Carrier Name & Tracking Number
+101,O-DUP-REF,2026-07-10,28.47,Sketchbook Pro,1,TBA901
+102,O-PARTIAL,2026-07-12,26.12,40PCS Ghost Party Cups,1,TBA902
+103,O-PARTIAL,2026-07-12,27.63,32PCS Ghost Plates,1,TBA902
+"""
+    with open(os.path.join(ref_dir, "Order History.csv"), 'w') as f:
+        f.write(orders_data)
+
+    # Duplicate refund rows ("Customer return" + "Account adjustment") for O-DUP-REF
+    # Plus a partial export-fee concession ($6.19) for O-PARTIAL
+    refunds_data = """Order ID,Refund Date,Refund Amount,Reversal Reason,Reversal Status
+O-DUP-REF,2026-07-14,28.47,Customer return,Completed
+O-DUP-REF,2026-07-14,28.47,Account adjustment,Completed
+O-PARTIAL,2026-07-18,6.19,Export fee reduced,Completed
+"""
+    with open(os.path.join(ref_dir, "Refund Details.csv"), 'w') as f:
+        f.write(refunds_data)
+
+    processor = AmazonProcessor(ref_dir)
+
+    bank_df = pl.DataFrame({
+        "Date": [date(2026, 7, 11), date(2026, 7, 15), date(2026, 7, 13), date(2026, 7, 19)],
+        "Transaction Details": ["AMZN Mktp CA", "AMZN Mktp CA", "AMZN Mktp CA", "AMZN Mktp CA"],
+        "Amount": [-28.47, 28.47, -53.75, 6.19],
+        "Account": ["rogers_cc", "rogers_cc", "rogers_cc", "rogers_cc"]
+    })
+
+    result = processor.process_transactions(bank_df)
+    assert len(result) == 5
+
+    # O-DUP-REF refund should match $28.47 (not doubled to $56.94) and flag both purchase & refund
+    sketch_purchase = result.filter(pl.col("Transaction Details") == "Sketchbook Pro")
+    assert sketch_purchase["Suggested Filter"][0] == "Yes"
+    assert sketch_purchase["Filter Reason"][0] == "Refunded Item"
+
+    sketch_refund = result.filter(pl.col("Transaction Details") == "Refund: Sketchbook Pro")
+    assert len(sketch_refund) == 1
+    assert sketch_refund["Amount"][0] == 28.47
+    assert sketch_refund["Suggested Filter"][0] == "Yes"
+
+    # O-PARTIAL ($6.19 export fee refund) must NOT flag the $26.12 Ghost Party Cups purchase as Refunded Item
+    cups_purchase = result.filter(pl.col("Transaction Details") == "40PCS Ghost Party Cups")
+    assert cups_purchase["Suggested Filter"][0] is None
+
+    partial_ref = result.filter(pl.col("Transaction Details").str.starts_with("Partial Refund:"))
+    assert len(partial_ref) == 1
+    assert partial_ref["Amount"][0] == 6.19
+    assert partial_ref["Suggested Filter"][0] is None
+
+
+def test_amazon_cross_period_shared_refund_and_penny_rounding(mock_data_dir):
+    ref_dir = mock_data_dir['reference_dir']
+
+    orders_data = """ASIN,Order ID,Ship Date,Total Amount,Product Name,Original Quantity,Carrier Name & Tracking Number
+201,O-PRIOR-SHARED,2026-06-15,85.00,Shared Kitchen Blender,1,TBA500
+202,O-ROUNDING,2026-07-20,14.99,Item One,1,TBA501
+203,O-ROUNDING,2026-07-20,14.98,Item Two,1,TBA501
+"""
+    with open(os.path.join(ref_dir, "Order History.csv"), 'w') as f:
+        f.write(orders_data)
+
+    refunds_data = """Order ID,Refund Date,Refund Amount,Reversal Status
+O-PRIOR-SHARED,2026-07-05,85.00,Completed
+"""
+    with open(os.path.join(ref_dir, "Refund Details.csv"), 'w') as f:
+        f.write(refunds_data)
+
+    # O-PRIOR-SHARED was already recorded in the historical register in June
+    register_data = """Date,Amount,Transaction Details,Category,Note
+2026-06-16,85.00,Shared Kitchen Blender,Home: Kitchen,Amazon
+"""
+    with open(os.path.join(ref_dir, "Jenn Mike Finance Tracker - Mike Transaction Register.csv"), 'w') as f:
+        f.write(register_data)
+
+    processor = AmazonProcessor(ref_dir)
+    assert "O-PRIOR-SHARED" in processor.reconciled_order_ids
+
+    # Current July batch only has the July refund (+85.00) and a shipment with $0.03 tax rounding ($29.97 vs -$30.00 bank charge)
+    bank_df = pl.DataFrame({
+        "Date": [date(2026, 7, 6), date(2026, 7, 21)],
+        "Transaction Details": ["AMZN Mktp CA", "AMZN Mktp CA"],
+        "Amount": [85.00, -30.00],
+        "Account": ["rogers_cc", "rogers_cc"]
+    })
+
+    result = processor.process_transactions(bank_df)
+    assert len(result) == 3
+
+    # Cross-period shared refund must NOT be auto-filtered so it credits the shared register
+    blender_ref = result.filter(pl.col("Transaction Details") == "Refund: Shared Kitchen Blender")
+    assert len(blender_ref) == 1
+    assert blender_ref["Suggested Filter"][0] is None
+
+    # Tax rounding shipment ($14.99 + $14.98 = $29.97) matches -$30.00 and absorbs -$0.03 residual
+    assert round(result["Amount"].sum(), 2) == round(bank_df["Amount"].sum(), 2)
+
+
+

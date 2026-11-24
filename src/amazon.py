@@ -1,4 +1,5 @@
 import os
+from collections import Counter
 import polars as pl
 import logging
 
@@ -15,6 +16,7 @@ class AmazonProcessor:
         self.refunds_df = None
         self.register_df = None
         self.personal_items_profile = set()
+        self.reconciled_order_ids = set()
         
         self._load_data()
         self._build_profile()
@@ -42,6 +44,10 @@ class AmazonProcessor:
             try:
                 df = pl.read_csv(self.refunds_path, null_values=["", "Not Available", "Not Applicable"], infer_schema_length=0)
                 df = df.rename({col: col.strip().lstrip('\ufeff') for col in df.columns})
+                if "Reversal Status" in df.columns:
+                    df = df.filter(
+                        ~pl.col("Reversal Status").fill_null("").str.strip_chars().str.to_lowercase().is_in(["pending", "failed", "cancelled"])
+                    )
                 df = df.with_columns(
                     pl.coalesce([
                         pl.col("Refund Date").str.slice(0, 10).str.strptime(pl.Date, "%Y-%m-%d", strict=False),
@@ -50,6 +56,8 @@ class AmazonProcessor:
                     ]).alias("Refund Date"),
                     pl.col("Refund Amount").str.replace_all(r'[\$,]', '').cast(pl.Float64, strict=False)
                 ).drop_nulls(subset=["Refund Date", "Refund Amount"])
+                # Deduplicate identical refund events (e.g. "Customer return" + "Account adjustment" rows)
+                df = df.unique(subset=["Order ID", "Refund Date", "Refund Amount"], keep="first", maintain_order=True)
                 self.refunds_df = df
             except Exception as e:
                 logger.error(f"Failed to load {self.refunds_path}: {e}")
@@ -136,7 +144,10 @@ class AmazonProcessor:
                                     used_register.add(i)
                                     break
                             
-                if not matched:
+                if matched:
+                    if row["Order ID"]:
+                        self.reconciled_order_ids.add(row["Order ID"])
+                else:
                     for product in products:
                         if product:
                             if len(product) > 60:
@@ -181,7 +192,9 @@ class AmazonProcessor:
                     left_on=["Order ID", "Refund Amount"],
                     right_on=["Order ID", "Total Amount"],
                     how="left"
-                ).unique(subset=["refund_idx"], keep="first")
+                ).unique(subset=["refund_idx"], keep="first").with_columns(
+                    pl.col("Product Name").is_not_null().alias("is_exact_item_refund")
+                )
                 
                 # Fallback to the first item in the order if amount didn't match exactly
                 order_products_fallback = self.orders_df.group_by("Order ID").agg(pl.col("Product Name").first().alias("Fallback Product Name"))
@@ -190,25 +203,33 @@ class AmazonProcessor:
                     pl.coalesce(["Product Name", "Fallback Product Name"]).alias("Product Name")
                 )
             else:
-                refunds_joined = self.refunds_df.with_columns(pl.lit("Amazon Refund").alias("Product Name"))
+                refunds_joined = self.refunds_df.with_columns(
+                    pl.lit("Amazon Refund").alias("Product Name"),
+                    pl.lit(True).alias("is_exact_item_refund")
+                )
                 
             refunds_grouped = refunds_joined.group_by(["Order ID", "Refund Date"]).agg(
                 pl.col("Refund Amount").sum().alias("Refund Total"),
                 pl.col("Product Name"),
-                pl.col("Refund Amount")
+                pl.col("Refund Amount"),
+                pl.col("is_exact_item_refund")
             )
 
-        refunded_items_keys = set()
+        refunded_items_counts = Counter()
         if refunds_grouped is not None:
             for ref_row in refunds_grouped.iter_rows(named=True):
                 order_id = ref_row["Order ID"]
-                for prod_name in ref_row["Product Name"]:
-                    if prod_name:
-                        refunded_items_keys.add((order_id, prod_name))
+                for prod_name, is_exact in zip(ref_row["Product Name"], ref_row["is_exact_item_refund"]):
+                    if prod_name and is_exact:
+                        refunded_items_counts[(order_id, prod_name)] += 1
 
         new_rows = []
         used_shipments = set()
         used_refunds = set()
+        matched_purchase_orders = set()
+        
+        orders_list = orders_grouped.to_dicts() if orders_grouped is not None else []
+        refunds_list = refunds_grouped.to_dicts() if refunds_grouped is not None else []
         
         for row in bank_df.iter_rows(named=True):
             merchant = row["Transaction Details"]
@@ -218,74 +239,108 @@ class AmazonProcessor:
             is_amazon = isinstance(merchant, str) and ("amazon" in merchant.lower() or "amzn" in merchant.lower())
             matched = False
             
-            if is_amazon and amount < 0 and orders_grouped is not None:
-                for ship_row in orders_grouped.iter_rows(named=True):
-                    ship_key = (ship_row["Order ID"], ship_row["Ship Date"], ship_row["Carrier Name & Tracking Number"])
-                    if ship_key in used_shipments:
-                        continue
+            if is_amazon and amount < 0 and orders_list:
+                # Two-tier tolerance: prefer exact match (< $0.01), fallback to tax rounding tolerance (<= $0.05)
+                best_ship_row = None
+                best_ship_key = None
+                for tol in (0.01, 0.05):
+                    for ship_row in orders_list:
+                        ship_key = (ship_row["Order ID"], ship_row["Ship Date"], ship_row["Carrier Name & Tracking Number"])
+                        if ship_key in used_shipments:
+                            continue
+                        ship_date = ship_row["Ship Date"]
+                        if ship_date is None:
+                            continue
+                        ship_total = -(ship_row["Shipment Total"])
+                        if abs(ship_total - amount) <= tol:
+                            days_diff = (date - ship_date).days
+                            if -3 <= days_diff <= 7:
+                                best_ship_row = ship_row
+                                best_ship_key = ship_key
+                                break
+                    if best_ship_row is not None:
+                        break
                         
-                    ship_date = ship_row["Ship Date"]
-                    if ship_date is None:
-                        continue
-                        
-                    ship_total = -(ship_row["Shipment Total"])
+                if best_ship_row is not None:
+                    ship_row = best_ship_row
+                    item_tuples = list(zip(ship_row["Product Name"], ship_row["Total Amount"], ship_row["Original Quantity"]))
+                    raw_item_sum = sum(-float(p) for _, p, _ in item_tuples)
+                    residual = round(amount - raw_item_sum, 2)
                     
-                    if abs(ship_total - amount) < 0.01:
-                        days_diff = (date - ship_date).days
-                        if -3 <= days_diff <= 7:
-                            for base_prod_name, prod_amount, qty_str in zip(ship_row["Product Name"], ship_row["Total Amount"], ship_row["Original Quantity"]):
-                                new_row = dict(row)
-                                
-                                is_refunded = (ship_row["Order ID"], base_prod_name) in refunded_items_keys
-                                
-                                try:
-                                    qty = int(qty_str)
-                                except (ValueError, TypeError):
-                                    qty = 1
-                                    
-                                prod_name_display = base_prod_name
-                                if qty > 1 and base_prod_name:
-                                    prod_name_display = f"{qty}x {base_prod_name}"
-                                
-                                new_row["Transaction Details"] = prod_name_display if prod_name_display else merchant
-                                new_row["Note"] = "Amazon"
-                                new_row["Amount"] = -prod_amount
-                                
-                                if is_refunded:
-                                    new_row["Suggested Filter"] = "Yes"
-                                    new_row["Filter Reason"] = "Refunded Item"
-                                    
-                                new_rows.append(new_row)
-                            matched = True
-                            used_shipments.add(ship_key)
-                            break
+                    for idx, (base_prod_name, prod_amount, qty_str) in enumerate(item_tuples):
+                        new_row = dict(row)
+                        item_key = (ship_row["Order ID"], base_prod_name)
+                        is_refunded = refunded_items_counts[item_key] > 0
+                        if is_refunded:
+                            refunded_items_counts[item_key] -= 1
                             
-            elif is_amazon and amount > 0 and refunds_grouped is not None:
-                for ref_row in refunds_grouped.iter_rows(named=True):
-                    ref_key = (ref_row["Order ID"], ref_row["Refund Date"])
-                    if ref_key in used_refunds:
-                        continue
+                        try:
+                            qty = int(qty_str)
+                        except (ValueError, TypeError):
+                            qty = 1
+                            
+                        prod_name_display = base_prod_name
+                        if qty > 1 and base_prod_name:
+                            prod_name_display = f"{qty}x {base_prod_name}"
                         
-                    ref_date = ref_row["Refund Date"]
-                    if ref_date is None:
-                        continue
+                        new_row["Transaction Details"] = prod_name_display if prod_name_display else merchant
+                        new_row["Note"] = "Amazon"
+                        adj_amount = -float(prod_amount)
+                        if idx == len(item_tuples) - 1 and abs(residual) > 0:
+                            adj_amount = round(adj_amount + residual, 2)
+                        new_row["Amount"] = adj_amount
                         
-                    ref_total = ref_row["Refund Total"]
+                        if is_refunded:
+                            new_row["Suggested Filter"] = "Yes"
+                            new_row["Filter Reason"] = "Refunded Item"
+                            
+                        new_rows.append(new_row)
+                    matched = True
+                    used_shipments.add(best_ship_key)
+                    if ship_row["Order ID"]:
+                        matched_purchase_orders.add(ship_row["Order ID"])
+                            
+            elif is_amazon and amount > 0 and refunds_list:
+                best_ref_row = None
+                best_ref_key = None
+                for tol in (0.01, 0.05):
+                    for ref_row in refunds_list:
+                        ref_key = (ref_row["Order ID"], ref_row["Refund Date"])
+                        if ref_key in used_refunds:
+                            continue
+                        ref_date = ref_row["Refund Date"]
+                        if ref_date is None:
+                            continue
+                        ref_total = ref_row["Refund Total"]
+                        if abs(ref_total - amount) <= tol:
+                            days_diff = (date - ref_date).days
+                            if -3 <= days_diff <= 7:
+                                best_ref_row = ref_row
+                                best_ref_key = ref_key
+                                break
+                    if best_ref_row is not None:
+                        break
+                        
+                if best_ref_row is not None:
+                    ref_row = best_ref_row
+                    ref_tuples = list(zip(ref_row["Product Name"], ref_row["Refund Amount"], ref_row["is_exact_item_refund"]))
+                    raw_ref_sum = sum(float(p) for _, p, _ in ref_tuples)
+                    residual = round(amount - raw_ref_sum, 2)
                     
-                    if abs(ref_total - amount) < 0.01:
-                        days_diff = (date - ref_date).days
-                        if -3 <= days_diff <= 7:
-                            for prod_name, prod_amount in zip(ref_row["Product Name"], ref_row["Refund Amount"]):
-                                new_row = dict(row)
-                                new_row["Transaction Details"] = f"Refund: {prod_name}" if prod_name else f"Refund: {merchant}"
-                                new_row["Note"] = "Amazon Refund"
-                                new_row["Amount"] = prod_amount
-                                new_row["Suggested Filter"] = "Yes"
-                                new_row["Filter Reason"] = "Refunded Item"
-                                new_rows.append(new_row)
-                            matched = True
-                            used_refunds.add(ref_key)
-                            break
+                    for idx, (prod_name, prod_amount, is_exact) in enumerate(ref_tuples):
+                        new_row = dict(row)
+                        prefix = "Refund" if is_exact else "Partial Refund"
+                        new_row["Transaction Details"] = f"{prefix}: {prod_name}" if prod_name else f"{prefix}: {merchant}"
+                        new_row["Note"] = "Amazon Refund"
+                        adj_amount = float(prod_amount)
+                        if idx == len(ref_tuples) - 1 and abs(residual) > 0:
+                            adj_amount = round(adj_amount + residual, 2)
+                        new_row["Amount"] = adj_amount
+                        new_row["_refund_order_id"] = ref_row["Order ID"]
+                        new_row["_is_exact_refund"] = bool(is_exact)
+                        new_rows.append(new_row)
+                    matched = True
+                    used_refunds.add(best_ref_key)
                             
             if not matched:
                 new_row = dict(row)
@@ -297,6 +352,21 @@ class AmazonProcessor:
                 
         if not new_rows:
             return bank_df
+            
+        # Finalize refund filter flags: if a refund is for an order already reconciled in a prior period's
+        # shared register (and the purchase is NOT in the current bank_df batch), do not auto-filter the refund
+        # so it properly credits the shared register.
+        for r in new_rows:
+            ref_order_id = r.pop("_refund_order_id", None)
+            is_exact_ref = r.pop("_is_exact_refund", True)
+            if ref_order_id is not None:
+                is_prior_shared_order = (
+                    ref_order_id in self.reconciled_order_ids
+                    and ref_order_id not in matched_purchase_orders
+                )
+                if not is_prior_shared_order and is_exact_ref:
+                    r["Suggested Filter"] = "Yes"
+                    r["Filter Reason"] = "Refunded Item"
             
         logger.info(f"Expanded {len(used_shipments)} Amazon shipments and {len(used_refunds)} refunds into {len(new_rows) - len(bank_df)} additional rows.")
             
