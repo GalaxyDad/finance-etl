@@ -30,3 +30,7 @@ data/processed/*
 pipeline.log
 *.log
 
+# Visual Interface Runtime & Local App Bundles
+.runtime/
+*.app/
+
