@@ -5,10 +5,264 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="csrf-token" content="{{CSRF_TOKEN}}">
   <title>Personal Finance ETL</title>
+  <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
-  <main id="app">
-    <h1>Personal Finance ETL</h1>
+  <header class="app-header">
+    <div class="header-top">
+      <div class="brand-group">
+        <h1 class="app-title">Personal Finance ETL</h1>
+        <span id="server-status-pill" class="status-pill status-ok">Connected · Local</span>
+      </div>
+      <div class="header-actions">
+        <button id="btn-copy-clipboard" type="button" class="btn btn-secondary">
+          Copy Latest Output to Clipboard
+        </button>
+        <button id="btn-run-tests" type="button" class="btn btn-secondary">
+          Run Test Suite
+        </button>
+        <button id="btn-quit-server" type="button" class="btn btn-danger-outline">
+          Quit Server
+        </button>
+      </div>
+    </div>
+
+    <nav class="tab-nav" role="tablist" aria-label="Workspace Sections">
+      <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="control-panel">
+        Control Panel
+      </button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="file-intake">
+        File Intake &amp; Inventory
+      </button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="rules-hints">
+        Rules &amp; Hints
+      </button>
+    </nav>
+  </header>
+
+  <div id="toast-banner" class="toast-banner hidden" role="status" aria-live="polite"></div>
+
+  <main class="workspace">
+    <!-- Tab 1: Control Panel -->
+    <section id="tab-control-panel" class="tab-panel active" role="tabpanel">
+      <div class="card">
+        <div class="card-header">
+          <h2>Workflow Presets</h2>
+          <span class="muted">Select a preset or customize flags below</span>
+        </div>
+        <div class="preset-grid">
+          <button type="button" class="preset-card" data-preset="dry-run-incremental">
+            <strong>Incremental Dry-Run Preview</strong>
+            <span>Preview new rows &amp; cache hits since last register without API calls.</span>
+          </button>
+          <button type="button" class="preset-card" data-preset="incremental-run">
+            <strong>Incremental Run + Archive</strong>
+            <span>Process new transactions since last register and archive raw CSVs.</span>
+          </button>
+          <button type="button" class="preset-card" data-preset="lookback-5">
+            <strong>Incremental w/ 5-Day Lookback</strong>
+            <span>Recover late-settling pending charges within 5 days of last register.</span>
+          </button>
+          <button type="button" class="preset-card" data-preset="fresh-recat">
+            <strong>Full Fresh Recategorization</strong>
+            <span>Reset merchant cache and re-evaluate all staged transactions.</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Pipeline Options</h2>
+          <span id="date-override-note" class="badge badge-info hidden">
+            Date From overrides --since-last-register
+          </span>
+        </div>
+        <form id="pipeline-form" class="options-grid">
+          <label class="toggle-item">
+            <input type="checkbox" id="opt-dry-run" name="dry_run">
+            <span><strong>--dry-run</strong><small>Preview only; skip Gemini calls &amp; export</small></span>
+          </label>
+          <label class="toggle-item">
+            <input type="checkbox" id="opt-since-last-register" name="since_last_register" checked>
+            <span><strong>--since-last-register</strong><small>Filter after latest register date</small></span>
+          </label>
+          <label class="toggle-item">
+            <input type="checkbox" id="opt-no-cache" name="no_cache">
+            <span>
+              <strong>--no-cache <span class="badge badge-warn">Resets Cache</span></strong>
+              <small>Delete merchant_cache.json before run</small>
+            </span>
+          </label>
+          <label class="toggle-item">
+            <input type="checkbox" id="opt-no-clipboard" name="no_clipboard">
+            <span><strong>--no-clipboard</strong><small>Skip automatic macOS clipboard copy</small></span>
+          </label>
+          <label class="toggle-item">
+            <input type="checkbox" id="opt-archive-raw" name="archive_raw">
+            <span><strong>--archive-raw</strong><small>Archive parsed raw CSVs on valid run</small></span>
+          </label>
+          <label class="toggle-item">
+            <input type="checkbox" id="opt-abort-validation" name="abort_on_validation_failure">
+            <span><strong>--abort-on-validation-failure</strong><small>Exit non-zero if validation fails</small></span>
+          </label>
+
+          <label class="input-item">
+            <span>--lookback-days (0–365)</span>
+            <input type="number" id="opt-lookback-days" name="lookback_days" min="0" max="365" value="0">
+          </label>
+          <label class="input-item">
+            <span>--keep-last (1–100)</span>
+            <input type="number" id="opt-keep-last" name="keep_last" min="1" max="100" value="3">
+          </label>
+          <label class="input-item">
+            <span>--date-from (YYYY-MM-DD)</span>
+            <input type="date" id="opt-date-from" name="date_from">
+          </label>
+          <label class="input-item">
+            <span>--date-to (YYYY-MM-DD)</span>
+            <input type="date" id="opt-date-to" name="date_to">
+          </label>
+        </form>
+
+        <div class="cli-preview-row">
+          <code id="cli-preview" class="cli-preview">./run.sh --since-last-register</code>
+          <button id="btn-run-pipeline" type="button" class="btn btn-primary">Run Pipeline</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Execution Progress</h2>
+          <span id="job-status-badge" class="status-pill status-idle">Idle</span>
+        </div>
+        <ol id="stage-stepper" class="stepper">
+          <li class="step" data-stage="extract">1. Extract &amp; Parse</li>
+          <li class="step" data-stage="amazon">2. Filter &amp; Amazon</li>
+          <li class="step" data-stage="categorize">3. Categorize (Gemini)</li>
+          <li class="step" data-stage="validate">4. Validate</li>
+          <li class="step" data-stage="export">5. Export &amp; Clipboard</li>
+        </ol>
+        <pre id="job-console" class="console-log">Ready. Select options and click "Run Pipeline" to begin.</pre>
+      </div>
+    </section>
+
+    <!-- Tab 2: File Intake & Inventory -->
+    <section id="tab-file-intake" class="tab-panel" role="tabpanel">
+      <div class="card">
+        <div class="card-header">
+          <h2>Guided CSV Intake</h2>
+          <span class="muted">Auto-routes bank statements to data/raw/ and reference CSVs to data/reference/</span>
+        </div>
+        <div id="drop-zone" class="drop-zone" tabindex="0" role="button" aria-label="Drop CSV files here or click to browse">
+          <p class="drop-zone-title">Drop bank statements or reference CSVs here</p>
+          <p class="drop-zone-sub">
+            Supports Rogers, Simplii, CIBC, Wealthsimple Custom Activity CSVs, Categories, Transaction Register, Order History, and Refund Details.
+          </p>
+          <button id="btn-browse-files" type="button" class="btn btn-primary">Choose CSV Files</button>
+          <input id="file-input" type="file" accept=".csv" multiple class="sr-only">
+        </div>
+        <ul id="upload-results" class="upload-results"></ul>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Latest Processed Output</h2>
+          <button id="btn-refresh-inventory" type="button" class="btn btn-secondary btn-sm">
+            Refresh Inventory
+          </button>
+        </div>
+        <div id="latest-output-summary" class="summary-strip">Loading inventory...</div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Staged Raw Bank CSVs (data/raw/)</h2>
+          <span id="archived-batches-pill" class="badge badge-neutral">0 archived batches</span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Filename</th>
+                <th>Detected Source</th>
+                <th>Rows</th>
+                <th>Size</th>
+                <th>Last Updated</th>
+              </tr>
+            </thead>
+            <tbody id="raw-files-tbody">
+              <tr><td colspan="5" class="muted">Loading...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Reference Datasets (data/reference/)</h2>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Canonical File</th>
+                <th>Status</th>
+                <th>Rows</th>
+                <th>Coverage</th>
+                <th>Last Updated</th>
+              </tr>
+            </thead>
+            <tbody id="reference-files-tbody">
+              <tr><td colspan="5" class="muted">Loading...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 3: Rules & Hints -->
+    <section id="tab-rules-hints" class="tab-panel" role="tabpanel">
+      <div class="card">
+        <div class="card-header">
+          <h2>Rules &amp; Categorization Hints</h2>
+          <span id="cached-merchants-pill" class="badge badge-neutral">Merchant cache: —</span>
+        </div>
+        <div class="rule-selector" role="tablist" aria-label="Rule Files">
+          <button type="button" class="rule-tab active" data-rule-id="category_hints">
+            category_hints.txt
+          </button>
+          <button type="button" class="rule-tab" data-rule-id="personal_keywords">
+            personal_soft_filter_keywords.txt
+          </button>
+          <button type="button" class="rule-tab" data-rule-id="personal_exclusions">
+            personal_soft_filter_exclusions.txt
+          </button>
+        </div>
+        <p class="muted rule-note">
+          Lines starting with <code>#</code> are comments. Editing active rules automatically invalidates
+          <code>merchant_cache.json</code> so the next run re-evaluates transactions; comment-only edits preserve the cache.
+        </p>
+        <textarea id="rule-editor-textarea" class="rule-textarea" rows="14" spellcheck="false" placeholder="Select a rule file to edit..."></textarea>
+        <div class="rule-actions">
+          <span id="rule-save-status" class="muted"></span>
+          <button id="btn-save-rule" type="button" class="btn btn-primary">Save Rule File</button>
+        </div>
+      </div>
+    </section>
   </main>
+
+  <!-- Native Overwrite Confirmation Dialog -->
+  <dialog id="overwrite-dialog" class="modal-dialog">
+    <form method="dialog" class="dialog-body">
+      <h3 id="overwrite-dialog-title">Replace existing file?</h3>
+      <p id="overwrite-dialog-message" class="muted"></p>
+      <div class="dialog-actions">
+        <button id="btn-overwrite-skip" type="submit" value="skip" class="btn btn-secondary">Skip</button>
+        <button id="btn-overwrite-confirm" type="submit" value="replace" class="btn btn-primary">Replace File</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/static/app.js" defer></script>
 </body>
 </html>

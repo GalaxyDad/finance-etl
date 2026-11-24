@@ -14,12 +14,20 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
+from src.ui.files import (
+    FileOverwriteConflictError,
+    IntakeValidationError,
+    get_data_inventory,
+    recopy_latest_to_clipboard,
+    save_intake_csv,
+)
 from src.ui.security import (
     ALLOWED_STATIC_ASSETS,
     SECURITY_HEADERS,
     SafePathPolicy,
+    SecurityViolationError,
     SessionManager,
     is_loopback_client,
     is_valid_host_header,
@@ -183,6 +191,11 @@ class FinanceETLRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/files/inventory":
+            self.server.touch_activity()
+            self._send_json(200, get_data_inventory(self.server.path_policy))
+            return
+
         self._send_json(404, {"error": "Not found."})
 
     def do_POST(self) -> None:  # noqa: N802
@@ -196,7 +209,7 @@ class FinanceETLRequestHandler(BaseHTTPRequestHandler):
             self._send_json(status_code, {"error": message})
             return
 
-        _ = self._read_request_body()
+        body = self._read_request_body()
         path = urlsplit(self.path).path
 
         if path == "/api/heartbeat":
@@ -210,6 +223,47 @@ class FinanceETLRequestHandler(BaseHTTPRequestHandler):
                 return
             self._send_json(200, {"ok": True, "shutting_down": True})
             self.server.request_shutdown()
+            return
+
+        if path == "/api/files/upload":
+            raw_filename = self.headers.get("X-Upload-Filename")
+            if not raw_filename:
+                self._send_json(400, {"error": "Missing X-Upload-Filename header."})
+                return
+            filename = unquote(raw_filename)
+            allow_overwrite = (self.headers.get("X-Allow-Overwrite") or "").strip().lower() == "true"
+            try:
+                result = save_intake_csv(
+                    self.server.path_policy,
+                    filename=filename,
+                    content=body,
+                    allow_overwrite=allow_overwrite,
+                )
+            except FileOverwriteConflictError as exc:
+                self._send_json(409, exc.conflict_info)
+                return
+            except (IntakeValidationError, SecurityViolationError) as exc:
+                self._send_json(422, {"error": str(exc)})
+                return
+            self.server.touch_activity()
+            self._send_json(200, result)
+            return
+
+        if path == "/api/actions/clipboard":
+            try:
+                result = recopy_latest_to_clipboard(self.server.path_policy)
+            except FileNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            except (IntakeValidationError, SecurityViolationError) as exc:
+                self._send_json(422, {"error": str(exc)})
+                return
+            except Exception as exc:
+                logger.exception("Clipboard copy failed")
+                self._send_json(500, {"error": f"Failed to copy to clipboard: {exc}"})
+                return
+            self.server.touch_activity()
+            self._send_json(200, result)
             return
 
         self._send_json(404, {"error": "Not found."})

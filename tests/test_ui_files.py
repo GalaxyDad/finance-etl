@@ -1,0 +1,441 @@
+import http.client
+import json
+import threading
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import quote
+
+import pytest
+
+from src.etl import process_bank_data
+from src.ui.files import EXPECTED_LEDGER_COLUMNS
+from src.ui.security import SECURITY_HEADERS
+from src.ui.server import create_ui_server
+
+
+def _start_server(tmp_path: Path):
+    server = create_ui_server(
+        repo_root=tmp_path,
+        host="127.0.0.1",
+        port=0,
+        idle_timeout_seconds=900.0,
+    )
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    return server, thread
+
+
+def _stop_server(server, thread: threading.Thread):
+    server.shutdown()
+    thread.join(timeout=2.0)
+    server.server_close()
+
+
+def _raw_request(
+    port: int,
+    method: str,
+    path: str,
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+) -> tuple[int, http.client.HTTPMessage, bytes]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+    try:
+        req_headers = dict(headers or {})
+        conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+        conn.putheader("Host", f"127.0.0.1:{port}")
+        for key, value in req_headers.items():
+            conn.putheader(key, value)
+        if body is not None and not any(k.lower() == "content-length" for k in req_headers):
+            conn.putheader("Content-Length", str(len(body)))
+        conn.endheaders(body)
+        resp = conn.getresponse()
+        return resp.status, resp.headers, resp.read()
+    finally:
+        conn.close()
+
+
+def _bootstrap_session(server) -> tuple[str, str]:
+    status, headers, _ = _raw_request(
+        server.server_port,
+        "GET",
+        f"/launch?token={server.session.bootstrap_token}",
+    )
+    assert status == 302
+    cookie_pair = headers.get("Set-Cookie").split(";", 1)[0]
+    status, _, body = _raw_request(
+        server.server_port,
+        "GET",
+        "/api/session",
+        headers={"Cookie": cookie_pair},
+    )
+    assert status == 200
+    csrf_token = json.loads(body.decode("utf-8"))["csrf_token"]
+    return cookie_pair, csrf_token
+
+
+def _upload(
+    server,
+    cookie_pair: str,
+    csrf_token: str,
+    filename: str,
+    content: bytes,
+    allow_overwrite: bool = False,
+) -> tuple[int, dict]:
+    headers = {
+        "Cookie": cookie_pair,
+        "Origin": f"http://127.0.0.1:{server.server_port}",
+        "X-CSRF-Token": csrf_token,
+        "Content-Type": "application/octet-stream",
+        "X-Upload-Filename": quote(filename),
+    }
+    if allow_overwrite:
+        headers["X-Allow-Overwrite"] = "true"
+    status, _, body = _raw_request(
+        server.server_port,
+        "POST",
+        "/api/files/upload",
+        headers=headers,
+        body=content,
+    )
+    return status, json.loads(body.decode("utf-8"))
+
+
+ROGERS_CSV = (
+    "Date,Activity Status,Merchant Name,Amount,Reference Number\n"
+    "2026-10-01,Posted,WALMART SUPERCENTER,45.67,REF1\n"
+).encode("utf-8")
+
+SIMPLII_CSV = (
+    " Date, Transaction Details, Funds Out, Funds In \n"
+    "10/02/2026,MCDONALDS RESTAURANT,12.50,\n"
+).encode("utf-8")
+
+CIBC_CSV = (
+    "2026-10-20,PAYMENT THANK YOU,,200.00,5223********3915\n"
+    "2026-10-21,COSTCO WHOLESALE,113.60,,5223********3915\n"
+).encode("utf-8")
+
+WS_CHEQUING_CSV = (
+    "transaction_date,transaction_type,transaction_sub_type,status,payee,amount\n"
+    "2026-10-25,Deposit,Aft,Completed,ACME CORP,2500.00\n"
+).encode("utf-8")
+
+WS_CREDIT_CSV = (
+    "transaction_date,transaction_type,status,merchant,amount\n"
+    "2026-10-26,Purchase,Completed,COFFEE SHOP,-5.75\n"
+).encode("utf-8")
+
+ORDER_HISTORY_CSV = (
+    "Order ID,Ship Date,Total Amount,Product Name,Original Quantity\n"
+    "701-1111111-1111111,2026-10-10T10:00:00Z,25.99,USB-C Cable,1\n"
+).encode("utf-8")
+
+REFUND_DETAILS_CSV = (
+    "Order ID,Refund Date,Refund Amount,Reversal Status\n"
+    "701-1111111-1111111,2026-10-12T10:00:00Z,25.99,Completed\n"
+).encode("utf-8")
+
+CATEGORIES_CSV = (
+    "Category,Jenn Mike Category,Full Category\n"
+    "Groceries,Food & Dining,Food & Dining: Groceries\n"
+    "Fast Food,Food & Dining,Food & Dining: Fast Food\n"
+).encode("utf-8")
+
+REGISTER_CSV = (
+    "Year Month,Date,Transaction Details,Amount,Category,Account,Note,Reporting Category\n"
+    "2026-06,2026-06-30,COSTCO WHOLESALE,120.00,Food & Dining: Groceries,cibc,,Food & Dining\n"
+).encode("utf-8")
+
+
+# 1. Auto-Routing All 9 Supported CSV Schemas
+def test_auto_routing_all_nine_supported_csv_schemas(tmp_path: Path):
+    server, thread = _start_server(tmp_path)
+    try:
+        cookie_pair, csrf_token = _bootstrap_session(server)
+
+        raw_cases = [
+            ("rogers_oct.csv", ROGERS_CSV, "rogers_oct.csv", "Rogers Credit Card"),
+            ("simplii_oct.csv", SIMPLII_CSV, "simplii_oct.csv", "Simplii Financial"),
+            ("chequing_oct.csv", WS_CHEQUING_CSV, "chequing_oct.csv", "Wealthsimple Chequing"),
+            ("ws_cc_oct.csv", WS_CREDIT_CSV, "ws_cc_oct.csv", "Wealthsimple Credit Card"),
+            ("cibc.csv", CIBC_CSV, "cibc.csv", "CIBC Bank"),
+            ("october_download.csv", CIBC_CSV, "cibc_october_download.csv", "CIBC Bank"),
+        ]
+        for upload_name, content, expected_name, expected_source in raw_cases:
+            status, data = _upload(server, cookie_pair, csrf_token, upload_name, content)
+            assert status == 200, f"Failed for {upload_name}: {data}"
+            assert data["category"] == "raw"
+            assert data["target_filename"] == expected_name
+            assert data["detected_source"] == expected_source
+            assert (tmp_path / "data" / "raw" / expected_name).is_file()
+
+        # Verify generic-named CIBC upload is parseable by process_bank_data()
+        (tmp_path / "data" / "raw" / "cibc.csv").unlink()
+        parsed_df = process_bank_data(str(tmp_path / "data" / "raw"))
+        cibc_rows = parsed_df.filter(parsed_df["Account"] == "cibc")
+        assert len(cibc_rows) == 2
+
+        ref_cases = [
+            ("Order History (1).csv", ORDER_HISTORY_CSV, "Order History.csv", "Amazon Order History"),
+            ("Refund Details_new.csv", REFUND_DETAILS_CSV, "Refund Details.csv", "Amazon Refund Details"),
+            (
+                "Categories_export.csv",
+                CATEGORIES_CSV,
+                "Jenn Mike Finance Tracker - Categories.csv",
+                "Allowed Categories Taxonomy",
+            ),
+            (
+                "Register_copy.csv",
+                REGISTER_CSV,
+                "Jenn Mike Finance Tracker - Mike Transaction Register.csv",
+                "Historical Transaction Register",
+            ),
+        ]
+        for upload_name, content, expected_name, expected_source in ref_cases:
+            status, data = _upload(server, cookie_pair, csrf_token, upload_name, content)
+            assert status == 200, f"Failed for {upload_name}: {data}"
+            assert data["category"] == "reference"
+            assert data["target_filename"] == expected_name
+            assert data["detected_source"] == expected_source
+            assert (tmp_path / "data" / "reference" / expected_name).is_file()
+    finally:
+        _stop_server(server, thread)
+
+
+# 2. Invalid & Malicious Upload Rejection
+def test_invalid_and_malicious_uploads_rejected(tmp_path: Path):
+    server, thread = _start_server(tmp_path)
+    try:
+        cookie_pair, csrf_token = _bootstrap_session(server)
+
+        # .zip archive rejected with unzip guidance
+        status, data = _upload(server, cookie_pair, csrf_token, "amazon_export.zip", b"PK\x03\x04dummy")
+        assert status == 422
+        assert "unzip" in data["error"].lower()
+
+        bad_cases = [
+            (".env", b"GEMINI_API_KEY=secret\n"),
+            ("../evil.csv", ROGERS_CSV),
+            (".hidden.csv", ROGERS_CSV),
+            ("binary.csv", b"Date,Amount\n2026-10-01,\x0010.00\n"),
+            ("empty.csv", b""),
+            ("Wallet-2026.csv", b"ColA,ColB,ColC\n1,2,3\n"),
+            ("rogers_transactions.csv", b"ColA,ColB\n1,2\n"),
+        ]
+        for filename, content in bad_cases:
+            status, data = _upload(server, cookie_pair, csrf_token, filename, content)
+            assert status in (400, 422), f"Expected 400/422 for {filename}, got {status}: {data}"
+
+        # Nothing written to data/raw or data/reference
+        raw_dir = tmp_path / "data" / "raw"
+        ref_dir = tmp_path / "data" / "reference"
+        assert not raw_dir.exists() or list(raw_dir.iterdir()) == []
+        assert not ref_dir.exists() or list(ref_dir.iterdir()) == []
+    finally:
+        _stop_server(server, thread)
+
+
+# 3. Accidental Overwrite Protection (409 -> Confirm 200)
+def test_overwrite_protection_and_confirmation(tmp_path: Path):
+    server, thread = _start_server(tmp_path)
+    try:
+        cookie_pair, csrf_token = _bootstrap_session(server)
+
+        status, _ = _upload(server, cookie_pair, csrf_token, "Order History.csv", ORDER_HISTORY_CSV)
+        assert status == 200
+
+        updated_orders = (
+            "Order ID,Ship Date,Total Amount,Product Name,Original Quantity\n"
+            "701-2222222-2222222,2026-10-15T10:00:00Z,99.00,Mechanical Keyboard,1\n"
+        ).encode("utf-8")
+
+        # Without overwrite flag -> 409 and original untouched
+        status, conflict = _upload(server, cookie_pair, csrf_token, "Order History.csv", updated_orders)
+        assert status == 409
+        assert conflict["target_filename"] == "Order History.csv"
+        assert conflict["category"] == "reference"
+        assert "existing_size_bytes" in conflict
+        assert "existing_modified_at" in conflict
+        target_file = tmp_path / "data" / "reference" / "Order History.csv"
+        assert target_file.read_bytes() == ORDER_HISTORY_CSV
+
+        # With X-Allow-Overwrite: true -> 200 and atomically replaced
+        status, replaced = _upload(
+            server,
+            cookie_pair,
+            csrf_token,
+            "Order History.csv",
+            updated_orders,
+            allow_overwrite=True,
+        )
+        assert status == 200
+        assert replaced["overwritten"] is True
+        assert target_file.read_bytes() == updated_orders
+    finally:
+        _stop_server(server, thread)
+
+
+# 4. Live Inventory Accuracy
+def test_live_inventory_accuracy(tmp_path: Path):
+    raw_dir = tmp_path / "data" / "raw"
+    archive_dir = raw_dir / "archive"
+    ref_dir = tmp_path / "data" / "reference"
+    proc_dir = tmp_path / "data" / "processed"
+    (archive_dir / "20260901_120000").mkdir(parents=True)
+    (archive_dir / "20261001_120000").mkdir(parents=True)
+    ref_dir.mkdir(parents=True)
+    proc_dir.mkdir(parents=True)
+
+    (raw_dir / "rogers_transactions.csv").write_bytes(ROGERS_CSV)
+    (raw_dir / "Wallet-2026-legacy.csv").write_text("UnknownA,UnknownB\n1,2\n", encoding="utf-8")
+    (raw_dir / ".gitkeep").write_text("", encoding="utf-8")
+
+    (ref_dir / "Jenn Mike Finance Tracker - Categories.csv").write_bytes(CATEGORIES_CSV)
+    (ref_dir / "Jenn Mike Finance Tracker - Mike Transaction Register.csv").write_bytes(REGISTER_CSV)
+    # Leave Order History.csv and Refund Details.csv missing on purpose
+
+    latest_csv = proc_dir / "consolidated_ledger_latest.csv"
+    header = ",".join(EXPECTED_LEDGER_COLUMNS)
+    row = ',2026-10-01,"WALMART, SUPERCENTER",45.67,Food & Dining: Groceries,rogers_cc,,,Grocery store purchase,,No,,'
+    latest_csv.write_text(f"{header}\n{row}\n", encoding="utf-8")
+
+    manifest_path = proc_dir / "run_manifest.jsonl"
+    manifest_entry = {"run_id": "abc123", "rows": 1, "is_valid": True}
+    manifest_path.write_text(
+        json.dumps({"run_id": "old", "rows": 5}) + "\n" + json.dumps(manifest_entry) + "\n",
+        encoding="utf-8",
+    )
+
+    server, thread = _start_server(tmp_path)
+    try:
+        cookie_pair, _ = _bootstrap_session(server)
+        status, headers, body = _raw_request(
+            server.server_port,
+            "GET",
+            "/api/files/inventory",
+            headers={"Cookie": cookie_pair},
+        )
+        assert status == 200
+        for name, expected in SECURITY_HEADERS.items():
+            assert headers.get(name) == expected
+
+        inv = json.loads(body.decode("utf-8"))
+        assert inv["archived_batches_count"] == 2
+
+        raw_by_name = {item["filename"]: item for item in inv["raw_files"]}
+        assert ".gitkeep" not in raw_by_name
+        assert raw_by_name["rogers_transactions.csv"]["recognized"] is True
+        assert raw_by_name["rogers_transactions.csv"]["detected_source"] == "Rogers Credit Card"
+        assert raw_by_name["rogers_transactions.csv"]["row_count"] == 1
+        assert raw_by_name["Wallet-2026-legacy.csv"]["recognized"] is False
+
+        ref_by_name = {item["filename"]: item for item in inv["reference_files"]}
+        assert len(inv["reference_files"]) == 4
+        assert ref_by_name["Jenn Mike Finance Tracker - Categories.csv"]["present"] is True
+        assert "2" in ref_by_name["Jenn Mike Finance Tracker - Categories.csv"]["coverage_note"]
+        assert ref_by_name["Jenn Mike Finance Tracker - Mike Transaction Register.csv"]["present"] is True
+        assert "2026-06-30" in ref_by_name["Jenn Mike Finance Tracker - Mike Transaction Register.csv"]["coverage_note"]
+        assert ref_by_name["Order History.csv"]["present"] is False
+        assert ref_by_name["Refund Details.csv"]["present"] is False
+
+        latest = inv["latest_output"]
+        assert latest["present"] is True
+        assert latest["row_count"] == 1
+        assert latest["last_manifest"] == manifest_entry
+    finally:
+        _stop_server(server, thread)
+
+
+# 5. Clipboard Re-Copy Utility
+def test_clipboard_recopy_utility(tmp_path: Path):
+    proc_dir = tmp_path / "data" / "processed"
+    proc_dir.mkdir(parents=True)
+
+    server, thread = _start_server(tmp_path)
+    try:
+        cookie_pair, csrf_token = _bootstrap_session(server)
+        post_headers = {
+            "Cookie": cookie_pair,
+            "Origin": f"http://127.0.0.1:{server.server_port}",
+            "X-CSRF-Token": csrf_token,
+        }
+
+        # Missing latest CSV -> 404
+        status, _, _ = _raw_request(
+            server.server_port,
+            "POST",
+            "/api/actions/clipboard",
+            headers=post_headers,
+        )
+        assert status == 404
+
+        # Tampered schema -> 422
+        latest_csv = proc_dir / "consolidated_ledger_latest.csv"
+        latest_csv.write_text("WrongCol1,WrongCol2\n1,2\n", encoding="utf-8")
+        status, _, _ = _raw_request(
+            server.server_port,
+            "POST",
+            "/api/actions/clipboard",
+            headers=post_headers,
+        )
+        assert status == 422
+
+        # Valid 13-column CSV -> 200 with headerless TSV passed to mocked pbcopy
+        header = ",".join(EXPECTED_LEDGER_COLUMNS)
+        row = ',2026-10-01,"WALMART, SUPERCENTER",45.67,Food & Dining: Groceries,rogers_cc,,,Grocery purchase,,No,,'
+        latest_csv.write_text(f"{header}\n{row}\n", encoding="utf-8")
+
+        with patch("src.ui.files.subprocess.run") as mock_run:
+            status, _, body = _raw_request(
+                server.server_port,
+                "POST",
+                "/api/actions/clipboard",
+                headers=post_headers,
+            )
+            assert status == 200
+            payload = json.loads(body.decode("utf-8"))
+            assert payload["ok"] is True
+            assert payload["copied_rows"] == 1
+
+            mock_run.assert_called_once()
+            args, kwargs = mock_run.call_args
+            assert args[0] == ["pbcopy"]
+            assert kwargs["check"] is True
+            tsv_text = kwargs["input"].decode("utf-8")
+            assert "Year Month" not in tsv_text
+            lines = tsv_text.strip("\r\n").split("\n")
+            assert len(lines) == 1
+            cols = lines[0].split("\t")
+            assert len(cols) == 13
+            assert cols[1] == "2026-10-01"
+            assert cols[2] == "WALMART, SUPERCENTER"
+            assert cols[3] == "45.67"
+    finally:
+        _stop_server(server, thread)
+
+
+# 6. Frontend Static Delivery (zero external URLs + strict CSP)
+def test_frontend_static_delivery_and_zero_external_urls(tmp_path: Path):
+    server, thread = _start_server(tmp_path)
+    try:
+        cookie_pair, _ = _bootstrap_session(server)
+        for path, expected_ct in (
+            ("/", "text/html; charset=utf-8"),
+            ("/static/styles.css", "text/css; charset=utf-8"),
+            ("/static/app.js", "application/javascript; charset=utf-8"),
+        ):
+            status, headers, body = _raw_request(
+                server.server_port,
+                "GET",
+                path,
+                headers={"Cookie": cookie_pair},
+            )
+            assert status == 200, f"Failed to fetch {path}"
+            assert headers.get("Content-Type") == expected_ct
+            for name, expected in SECURITY_HEADERS.items():
+                assert headers.get(name) == expected
+            text = body.decode("utf-8")
+            assert "http://" not in text.lower(), f"External http:// URL found in {path}"
+            assert "https://" not in text.lower(), f"External https:// URL found in {path}"
+    finally:
+        _stop_server(server, thread)
