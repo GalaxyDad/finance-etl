@@ -563,7 +563,8 @@ def call_gemini_categorization(
     exclusion_keywords=None,
     category_hints=None,
     transactions_df: pl.DataFrame = None,
-    strict_categories: bool = False
+    strict_categories: bool = False,
+    progress_callback=None
 ):
     client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
     
@@ -614,8 +615,14 @@ def call_gemini_categorization(
     rate_limited_models = set()
 
     chunk_size = 50
-    for i in range(0, len(uncached_merchants), chunk_size):
+    total_batches = (len(uncached_merchants) + chunk_size - 1) // chunk_size
+    for idx, i in enumerate(range(0, len(uncached_merchants), chunk_size)):
         chunk = uncached_merchants[i:i + chunk_size]
+        if progress_callback is not None:
+            try:
+                progress_callback(batch_current=idx + 1, batch_total=total_batches, batch_size=len(chunk))
+            except Exception:
+                pass
         history_context = select_relevant_history(reg_df, chunk_merchants=chunk, limit=100)
         merchant_context = _build_merchant_context_summary(transactions_df, chunk)
         context_block = f"\n        Merchant Transaction Context (Direction, Typical Amount, Accounts):\n        {json.dumps(merchant_context)}\n" if merchant_context else ""

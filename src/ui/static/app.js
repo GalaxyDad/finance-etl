@@ -65,6 +65,8 @@
     });
     if (targetName === "file-intake") {
       refreshInventory();
+    } else if (targetName === "rules-hints") {
+      loadRules();
     }
   }
 
@@ -183,14 +185,15 @@
     if (name === "dry-run-incremental") {
       setCheck("opt-dry-run", true);
       setCheck("opt-since-last-register", true);
+      setVal("opt-lookback-days", "3");
     } else if (name === "incremental-run") {
       setCheck("opt-since-last-register", true);
-      setCheck("opt-archive-raw", true);
-    } else if (name === "lookback-5") {
-      setCheck("opt-since-last-register", true);
-      setVal("opt-lookback-days", "5");
-    } else if (name === "fresh-recat") {
-      setCheck("opt-no-cache", true);
+      setVal("opt-lookback-days", "3");
+    } else if (name === "full-staged") {
+      // All defaults (dry_run=false, since_last_register=false)
+    } else if (name === "custom-date-range") {
+      const dateFromEl = document.getElementById("opt-date-from");
+      if (dateFromEl) dateFromEl.focus();
     }
     updateCliPreview();
   }
@@ -198,6 +201,274 @@
   document.querySelectorAll(".preset-card").forEach((card) => {
     card.addEventListener("click", () => applyPreset(card.dataset.preset));
   });
+
+  // --- Live Pipeline / Test Execution & SSE Stream ---
+  const btnRunPipeline = document.getElementById("btn-run-pipeline");
+  const btnRunTests = document.getElementById("btn-run-tests");
+  const jobStatusBadge = document.getElementById("job-status-badge");
+  const jobConsole = document.getElementById("job-console");
+  const logFilterInput = document.getElementById("log-filter-input");
+  const autoscrollToggle = document.getElementById("opt-autoscroll");
+
+  let allLogLines = [];
+  let wasJobRunning = false;
+  let sseSource = null;
+
+  function classifyLogLine(text) {
+    if (text.includes("ERROR") || text.includes("FAILED") || text.includes("Traceback")) {
+      return "log-err";
+    }
+    if (text.includes("[FLAG]") || text.includes("WARNING") || text.includes("[!]")) {
+      return "log-warn";
+    }
+    if (text.includes("[SUCCESS]") || text.includes("Success!") || text.includes("PASSED") || text.includes("[OK]")) {
+      return "log-ok";
+    }
+    if (text.includes("[DRY-RUN]") || text.includes("[PRE-FLIGHT]")) {
+      return "log-info-accent";
+    }
+    if (text.includes("===") && (text.includes("SUMMARY") || text.includes("DIGEST") || text.includes("COVERAGE"))) {
+      return "log-heading";
+    }
+    return "";
+  }
+
+  function appendLogLineToDom(text) {
+    if (!jobConsole) return;
+    const filter = (logFilterInput?.value || "").trim().toLowerCase();
+    if (filter && !text.toLowerCase().includes(filter)) return;
+    const div = document.createElement("div");
+    const cls = classifyLogLine(text);
+    div.className = cls ? `log-line ${cls}` : "log-line";
+    div.textContent = text;
+    jobConsole.appendChild(div);
+    if (autoscrollToggle?.checked) {
+      jobConsole.scrollTop = jobConsole.scrollHeight;
+    }
+  }
+
+  function renderFilteredLogs() {
+    if (!jobConsole) return;
+    jobConsole.textContent = "";
+    allLogLines.forEach((line) => appendLogLineToDom(line));
+  }
+
+  if (logFilterInput) {
+    logFilterInput.addEventListener("input", renderFilteredLogs);
+  }
+
+  function updateStageCard(stageName, stageInfo) {
+    const el = document.querySelector(`#stage-stepper .step[data-stage="${stageName}"]`);
+    if (!el || !stageInfo) return;
+    const status = stageInfo.status || "pending";
+    el.className = `step stage-${status}`;
+    const detailEl = el.querySelector(".step-detail");
+    if (detailEl) {
+      detailEl.textContent = stageInfo.detail || status;
+    }
+  }
+
+  function updateJobStatusUi(statusObj) {
+    if (!statusObj) return;
+    const running = Boolean(statusObj.running);
+
+    if (btnRunPipeline) btnRunPipeline.disabled = running;
+    if (btnRunTests) btnRunTests.disabled = running;
+
+    if (jobStatusBadge) {
+      if (running) {
+        jobStatusBadge.textContent = `Running (${statusObj.job_type || "job"})`;
+        jobStatusBadge.className = "status-pill badge-info";
+      } else if (statusObj.exit_code === 0) {
+        jobStatusBadge.textContent = "Completed (exit 0)";
+        jobStatusBadge.className = "status-pill status-ok";
+      } else if (statusObj.exit_code !== null && statusObj.exit_code !== undefined) {
+        jobStatusBadge.textContent = `Failed (exit ${statusObj.exit_code})`;
+        jobStatusBadge.className = "status-pill badge-err";
+      } else {
+        jobStatusBadge.textContent = "Idle";
+        jobStatusBadge.className = "status-pill status-idle";
+      }
+    }
+
+    if (statusObj.stages) {
+      Object.entries(statusObj.stages).forEach(([name, info]) => updateStageCard(name, info));
+    }
+
+    if (wasJobRunning && !running) {
+      refreshInventory();
+      loadRules();
+    }
+    wasJobRunning = running;
+  }
+
+  function connectJobStream() {
+    if (sseSource) sseSource.close();
+    sseSource = new EventSource("/api/jobs/stream");
+
+    sseSource.addEventListener("status", (evt) => {
+      try {
+        const data = JSON.parse(evt.data);
+        if (data.running && !wasJobRunning) {
+          allLogLines = [];
+          if (jobConsole) jobConsole.textContent = "";
+        }
+        updateJobStatusUi(data);
+      } catch (_err) {
+        // Ignore malformed event
+      }
+    });
+
+    sseSource.addEventListener("stage", (evt) => {
+      try {
+        const data = JSON.parse(evt.data);
+        updateStageCard(data.stage, data);
+      } catch (_err) {
+        // Ignore malformed event
+      }
+    });
+
+    sseSource.addEventListener("log", (evt) => {
+      try {
+        const data = JSON.parse(evt.data);
+        const line = data.line || "";
+        allLogLines.push(line);
+        appendLogLineToDom(line);
+      } catch (_err) {
+        // Ignore malformed event
+      }
+    });
+  }
+
+  if (btnRunPipeline) {
+    btnRunPipeline.addEventListener("click", async () => {
+      try {
+        allLogLines = [];
+        if (jobConsole) jobConsole.textContent = "";
+        const resp = await apiFetch("/api/jobs/pipeline", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(getPipelineOptions()),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          showToast(data.error || "Failed to start pipeline.", true);
+          return;
+        }
+        showToast(`Started pipeline: ${data.cli_preview}`);
+      } catch (err) {
+        showToast(`Pipeline launch failed: ${err.message}`, true);
+      }
+    });
+  }
+
+  if (btnRunTests) {
+    btnRunTests.addEventListener("click", async () => {
+      switchTab("control-panel");
+      try {
+        allLogLines = [];
+        if (jobConsole) jobConsole.textContent = "";
+        const resp = await apiFetch("/api/jobs/tests", { method: "POST" });
+        const data = await resp.json();
+        if (!resp.ok) {
+          showToast(data.error || "Failed to start test suite.", true);
+          return;
+        }
+        showToast("Started pytest test suite.");
+      } catch (err) {
+        showToast(`Test launch failed: ${err.message}`, true);
+      }
+    });
+  }
+
+  // --- Rules & Hints Editor ---
+  const ruleTabs = document.querySelectorAll(".rule-tab");
+  const ruleTextarea = document.getElementById("rule-editor-textarea");
+  const ruleDescription = document.getElementById("rule-description");
+  const ruleSaveStatus = document.getElementById("rule-save-status");
+  const ruleCacheBanner = document.getElementById("rule-cache-banner");
+  const cachedMerchantsPill = document.getElementById("cached-merchants-pill");
+  const btnSaveRule = document.getElementById("btn-save-rule");
+
+  let rulesById = {};
+  let activeRuleId = "category_hints";
+
+  function renderActiveRule() {
+    const rule = rulesById[activeRuleId];
+    ruleTabs.forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.ruleId === activeRuleId);
+    });
+    if (!rule) return;
+    if (ruleTextarea) ruleTextarea.value = rule.content || "";
+    if (ruleDescription) ruleDescription.textContent = rule.description || "";
+    if (ruleSaveStatus) {
+      ruleSaveStatus.textContent = `Active rules: ${rule.active_count} · Updated ${formatTimestamp(rule.modified_at)}`;
+    }
+  }
+
+  async function loadRules() {
+    try {
+      const resp = await apiFetch("/api/rules");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      rulesById = {};
+      (data.rules || []).forEach((r) => {
+        rulesById[r.rule_id] = r;
+      });
+      if (cachedMerchantsPill) {
+        cachedMerchantsPill.textContent = `Merchant cache: ${data.cached_merchants_count || 0} entries`;
+      }
+      renderActiveRule();
+    } catch (_err) {
+      // Non-fatal
+    }
+  }
+
+  ruleTabs.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      activeRuleId = btn.dataset.ruleId;
+      if (ruleCacheBanner) ruleCacheBanner.classList.add("hidden");
+      renderActiveRule();
+    });
+  });
+
+  if (btnSaveRule) {
+    btnSaveRule.addEventListener("click", async () => {
+      const content = ruleTextarea ? ruleTextarea.value : "";
+      try {
+        const resp = await apiFetch(`/api/rules/${encodeURIComponent(activeRuleId)}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          showToast(data.error || "Failed to save rule file.", true);
+          return;
+        }
+        if (rulesById[activeRuleId]) {
+          rulesById[activeRuleId].content = content;
+          rulesById[activeRuleId].active_count = data.active_count;
+          rulesById[activeRuleId].modified_at = data.modified_at;
+        }
+        if (cachedMerchantsPill) {
+          cachedMerchantsPill.textContent = `Merchant cache: ${data.cached_merchants_count || 0} entries`;
+        }
+        if (ruleSaveStatus) {
+          ruleSaveStatus.textContent = `Active rules: ${data.active_count} · Saved ${formatTimestamp(data.modified_at)}`;
+        }
+        if (ruleCacheBanner) {
+          ruleCacheBanner.textContent = data.cache_invalidated
+            ? "Active rules changed: merchant_cache.json has been invalidated so the next run re-evaluates transactions."
+            : "Saved with no active rule changes: merchant_cache.json was preserved.";
+          ruleCacheBanner.className = `toast-banner ${data.cache_invalidated ? "toast-err" : "toast-ok"}`;
+        }
+        showToast(`Saved ${data.filename} (${data.active_count} active rules).`);
+      } catch (err) {
+        showToast(`Save failed: ${err.message}`, true);
+      }
+    });
+  }
 
   // --- File Intake & Overwrite Confirmation ---
   const dropZone = document.getElementById("drop-zone");
@@ -460,4 +731,6 @@
   // Initial state
   updateCliPreview();
   refreshInventory();
+  loadRules();
+  connectJobStream();
 })();

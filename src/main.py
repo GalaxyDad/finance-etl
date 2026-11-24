@@ -26,21 +26,50 @@ import json
 def setup_logger():
     logger = logging.getLogger()
     logger.setLevel(logging.INFO)
-    
-    # Create handlers
-    file_handler = logging.FileHandler('pipeline.log')
-    console_handler = logging.StreamHandler(sys.stdout)
-    
-    # Create formatters and add it to handlers
-    log_format = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-    file_handler.setFormatter(log_format)
-    console_handler.setFormatter(log_format)
-    
-    # Add handlers to the logger
-    logger.addHandler(file_handler)
-    logger.addHandler(console_handler)
-    
+
+    if not logger.handlers:
+        # Create handlers
+        file_handler = logging.FileHandler('pipeline.log')
+        console_handler = logging.StreamHandler(sys.stdout)
+
+        # Create formatters and add it to handlers
+        log_format = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+        file_handler.setFormatter(log_format)
+        console_handler.setFormatter(log_format)
+
+        # Add handlers to the logger
+        logger.addHandler(file_handler)
+        logger.addHandler(console_handler)
+
     return logger
+
+
+class ProgressEmitter:
+    """Opt-in JSONL progress emitter writing to FINANCE_ETL_PROGRESS_FD when set."""
+
+    def __init__(self, fd: int | None = None) -> None:
+        if fd is None:
+            raw = os.environ.get("FINANCE_ETL_PROGRESS_FD", "").strip()
+            if raw:
+                try:
+                    fd = int(raw)
+                except ValueError:
+                    fd = None
+        self._fd: int | None = fd
+
+    def emit(self, event: dict) -> None:
+        if self._fd is None:
+            return
+        try:
+            payload = (json.dumps(event) + "\n").encode("utf-8")
+            os.write(self._fd, payload)
+        except OSError:
+            pass
+
+    def stage(self, stage: str, status: str, detail: str = "", **extra) -> None:
+        event = {"event": "stage", "stage": stage, "status": status, "detail": detail}
+        event.update(extra)
+        self.emit(event)
 
 def _load_text_config(reference_dir: str, filename: str, header_lines: list[str], logger: logging.Logger) -> list[str]:
     """Load a line-per-entry config file, auto-generating a template if missing."""
@@ -154,16 +183,21 @@ def main():
     args = parser.parse_args()
 
     logger = setup_logger()
+    progress = ProgressEmitter()
     
     raw_dir = "data/raw"
     reference_dir = "data/reference"
     processed_dir = "data/processed"
     
+    progress.stage("extract", "running", "Extracting and parsing bank CSVs")
     logger.info("Processing bank data...")
     raw_df = process_bank_data(raw_dir)
     
     if len(raw_df) == 0:
         logger.info("No raw data found.")
+        progress.stage("extract", "completed", "No raw data found", rows=0)
+        for skipped_stage in ("amazon", "categorize", "validate", "export"):
+            progress.stage(skipped_stage, "skipped", "No raw data to process")
         return
         
     max_reg_date = run_preflight_checks(raw_dir, reference_dir, raw_df, logger)
@@ -186,11 +220,24 @@ def main():
         
     if len(raw_df) == 0:
         logger.info("No data left after date filtering.")
+        progress.stage("extract", "completed", "No rows left after filtering", rows=0, max_reg_date=max_reg_date)
+        for skipped_stage in ("amazon", "categorize", "validate", "export"):
+            progress.stage(skipped_stage, "skipped", "No rows remaining after filter")
         return
-        
+
+    progress.stage("extract", "completed", f"Extracted {len(raw_df)} rows", rows=len(raw_df), max_reg_date=max_reg_date)
+
+    progress.stage("amazon", "running", "Expanding Amazon shipments and refunds")
     amazon_processor = AmazonProcessor(reference_dir)
     df = amazon_processor.process_transactions(raw_df)
     personal_items_profile = amazon_processor.get_personal_items_profile()
+    progress.stage(
+        "amazon",
+        "completed",
+        f"{len(df)} rows post-expansion ({len(personal_items_profile)} profile items)",
+        rows=len(df),
+        personal_profile_count=len(personal_items_profile),
+    )
         
     unique_merchants = df['Transaction Details'].unique().to_list()
     
@@ -255,7 +302,15 @@ def main():
         logger.info(f"[DRY-RUN]   Personal Keywords: {len(personal_keywords)}")
         logger.info(f"[DRY-RUN]   Exclusion Keywords: {len(exclusion_keywords)}")
         logger.info(f"[DRY-RUN]   Category Hints: {len(category_hints)}")
-        
+
+        progress.stage(
+            "categorize",
+            "skipped",
+            f"Dry-run: {uncached_count} API call(s) needed",
+            uncached_count=uncached_count,
+        )
+        progress.stage("validate", "skipped", "Skipped in dry-run")
+        progress.stage("export", "skipped", "Skipped in dry-run")
         return
         
     if args.no_cache:
@@ -265,6 +320,17 @@ def main():
             logger.info("Cleared existing merchant cache (--no-cache passed).")
 
     logger.info(f"Found {len(unique_merchants)} unique merchants. Calling Gemini for categorization...")
+    progress.stage("categorize", "running", f"Categorizing {len(unique_merchants)} unique merchants")
+
+    def _on_categorization_batch(batch_current: int, batch_total: int, batch_size: int) -> None:
+        progress.stage(
+            "categorize",
+            "running",
+            f"Batch {batch_current} of {batch_total} ({batch_size} merchants)",
+            batch_current=batch_current,
+            batch_total=batch_total,
+            batch_size=batch_size,
+        )
     
     mapping = call_gemini_categorization(
         unique_merchants,
@@ -273,12 +339,15 @@ def main():
         personal_keywords,
         exclusion_keywords,
         category_hints,
-        transactions_df=df
+        transactions_df=df,
+        progress_callback=_on_categorization_batch,
     )
+    progress.stage("categorize", "completed", f"Categorized {len(unique_merchants)} unique merchants")
     
     logger.info("Formatting output...")
     output_df = format_output(df, mapping)
     
+    progress.stage("validate", "running", "Running multi-stage validation checks")
     logger.info("Running validation checks...")
     allowed_categories = load_allowed_categories(reference_dir)
     is_valid, messages = validate_pipeline(raw_df, df, output_df, allowed_categories=allowed_categories)
@@ -290,7 +359,16 @@ def main():
             
     if args.abort_on_validation_failure and not is_valid:
         logger.error("Validation failed and --abort-on-validation-failure is set. Aborting export.")
+        progress.stage("validate", "failed", "Validation failed")
+        progress.stage("export", "aborted", "Aborted due to --abort-on-validation-failure")
         sys.exit(1)
+
+    if is_valid:
+        progress.stage("validate", "completed", "Validation passed")
+    else:
+        progress.stage("validate", "warning", "Validation completed with warnings")
+
+    progress.stage("export", "running", "Writing consolidated ledger and manifest")
             
     # Calculate Cache Hit Rate
     normalized_merchants = {normalize_merchant_name(m) for m in unique_merchants}
@@ -379,6 +457,8 @@ def main():
                 if os.path.exists(f):
                     shutil.move(f, os.path.join(archive_dir, os.path.basename(f)))
             logger.info(f"Archived {len(parsed_csvs)} successfully processed raw CSV file(s) to {archive_dir}.")
+
+    progress.stage("export", "completed", f"Exported {len(output_df)} rows to {filename}", rows=len(output_df))
 
 if __name__ == "__main__":
     main()

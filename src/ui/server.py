@@ -6,7 +6,10 @@ import argparse
 import json
 import logging
 import os
+import queue
+import select
 import signal
+import socket
 import sys
 import threading
 import time
@@ -23,6 +26,8 @@ from src.ui.files import (
     recopy_latest_to_clipboard,
     save_intake_csv,
 )
+from src.ui.rules import get_rule, list_rules, save_rule
+from src.ui.runner import JobBusyError, JobRunner
 from src.ui.security import (
     ALLOWED_STATIC_ASSETS,
     SECURITY_HEADERS,
@@ -196,7 +201,93 @@ class FinanceETLRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, get_data_inventory(self.server.path_policy))
             return
 
+        if path == "/api/rules":
+            self.server.touch_activity()
+            self._send_json(200, list_rules(self.server.path_policy))
+            return
+
+        if path.startswith("/api/rules/"):
+            rule_id = unquote(path[len("/api/rules/") :])
+            try:
+                rule_data = get_rule(self.server.path_policy, rule_id)
+            except (KeyError, SecurityViolationError):
+                self._send_json(404, {"error": f"Unknown rule file: {rule_id}"})
+                return
+            self.server.touch_activity()
+            self._send_json(200, rule_data)
+            return
+
+        if path == "/api/jobs/status":
+            self.server.touch_activity()
+            self._send_json(200, self.server.job_runner.get_status())
+            return
+
+        if path == "/api/jobs/stream":
+            self._handle_sse_stream()
+            return
+
         self._send_json(404, {"error": "Not found."})
+
+    def _client_disconnected(self) -> bool:
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            if readable:
+                peek = self.connection.recv(1, socket.MSG_PEEK)
+                return peek == b""
+        except (OSError, ValueError):
+            return True
+        return False
+
+    def _write_sse_chunk(self, payload: bytes) -> bool:
+        try:
+            self.wfile.write(payload)
+            self.wfile.flush()
+            return True
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return False
+
+    def _handle_sse_stream(self) -> None:
+        self.server.touch_activity()
+        self.server.increment_sse_clients()
+        history, sub_q = self.server.job_runner.subscribe()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self._apply_security_headers()
+            self.end_headers()
+
+            if history:
+                for event_type, data in history:
+                    chunk = f"event: {event_type}\ndata: {json.dumps(data)}\n\n".encode("utf-8")
+                    if not self._write_sse_chunk(chunk):
+                        return
+            else:
+                initial_status = self.server.job_runner.get_status()
+                chunk = f"event: status\ndata: {json.dumps(initial_status)}\n\n".encode("utf-8")
+                if not self._write_sse_chunk(chunk):
+                    return
+
+            last_ping = time.monotonic()
+            while not self.server._stop_reaper.is_set():
+                if self._client_disconnected():
+                    return
+                try:
+                    event_type, data = sub_q.get(timeout=0.2)
+                    chunk = f"event: {event_type}\ndata: {json.dumps(data)}\n\n".encode("utf-8")
+                    if not self._write_sse_chunk(chunk):
+                        return
+                    last_ping = time.monotonic()
+                except queue.Empty:
+                    now = time.monotonic()
+                    if now - last_ping >= 15.0:
+                        if not self._write_sse_chunk(b": ping\n\n"):
+                            return
+                        last_ping = now
+        finally:
+            self.server.job_runner.unsubscribe(sub_q)
+            self.server.decrement_sse_clients()
 
     def do_POST(self) -> None:  # noqa: N802
         if not self._check_connection_guards():
@@ -266,15 +357,78 @@ class FinanceETLRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, result)
             return
 
+        if path == "/api/jobs/pipeline":
+            try:
+                payload = json.loads(body.decode("utf-8")) if body else {}
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Request body must be valid JSON."})
+                return
+            try:
+                result = self.server.job_runner.start_pipeline(payload)
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            except JobBusyError as exc:
+                self._send_json(409, {"error": str(exc)})
+                return
+            self.server.touch_activity()
+            self._send_json(202, result)
+            return
+
+        if path == "/api/jobs/tests":
+            try:
+                result = self.server.job_runner.start_tests()
+            except JobBusyError as exc:
+                self._send_json(409, {"error": str(exc)})
+                return
+            self.server.touch_activity()
+            self._send_json(202, result)
+            return
+
+        self._send_json(404, {"error": "Not found."})
+
+    def do_PUT(self) -> None:  # noqa: N802
+        if not self._check_connection_guards():
+            return
+
+        ok, status_code, message = validate_mutating_headers(
+            self.headers, self.server.server_port, self.server.session
+        )
+        if not ok:
+            self._send_json(status_code, {"error": message})
+            return
+
+        body = self._read_request_body()
+        path = urlsplit(self.path).path
+
+        if path.startswith("/api/rules/"):
+            rule_id = unquote(path[len("/api/rules/") :])
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Request body must be valid JSON."})
+                return
+            if not isinstance(payload, dict) or "content" not in payload:
+                self._send_json(400, {"error": "JSON body must contain a 'content' field."})
+                return
+            try:
+                result = save_rule(self.server.path_policy, rule_id, payload["content"])
+            except (KeyError, SecurityViolationError):
+                self._send_json(404, {"error": f"Unknown rule file: {rule_id}"})
+                return
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self.server.touch_activity()
+            self._send_json(200, result)
+            return
+
         self._send_json(404, {"error": "Not found."})
 
     def _method_not_allowed(self) -> None:
         if not self._check_connection_guards():
             return
         self._send_json(405, {"error": "Method not allowed."})
-
-    def do_PUT(self) -> None:  # noqa: N802
-        self._method_not_allowed()
 
     def do_DELETE(self) -> None:  # noqa: N802
         self._method_not_allowed()
@@ -315,7 +469,8 @@ class FinanceETLHTTPServer(ThreadingHTTPServer):
         self._state_lock = threading.Lock()
         self.last_activity_monotonic: float = time.monotonic()
         self._active_sse_clients: int = 0
-        self.job_running_check: Callable[[], bool] = lambda: False
+        self.job_runner = JobRunner(self.repo_root)
+        self.job_running_check: Callable[[], bool] = lambda: self.job_runner.is_running
 
         self._stop_reaper = threading.Event()
         self._shutdown_lock = threading.Lock()

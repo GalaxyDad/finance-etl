@@ -53,19 +53,19 @@
         <div class="preset-grid">
           <button type="button" class="preset-card" data-preset="dry-run-incremental">
             <strong>Incremental Dry-Run Preview</strong>
-            <span>Preview new rows &amp; cache hits since last register without API calls.</span>
+            <span>Preview new rows &amp; cache hits since last register (3-day lookback) without API calls.</span>
           </button>
           <button type="button" class="preset-card" data-preset="incremental-run">
-            <strong>Incremental Run + Archive</strong>
-            <span>Process new transactions since last register and archive raw CSVs.</span>
+            <strong>Full Incremental Run</strong>
+            <span>Process new transactions since last register with 3-day settlement lookback.</span>
           </button>
-          <button type="button" class="preset-card" data-preset="lookback-5">
-            <strong>Incremental w/ 5-Day Lookback</strong>
-            <span>Recover late-settling pending charges within 5 days of last register.</span>
+          <button type="button" class="preset-card" data-preset="full-staged">
+            <strong>Full Staged Ledger Run</strong>
+            <span>Process all staged raw files in data/raw/ with default settings.</span>
           </button>
-          <button type="button" class="preset-card" data-preset="fresh-recat">
-            <strong>Full Fresh Recategorization</strong>
-            <span>Reset merchant cache and re-evaluate all staged transactions.</span>
+          <button type="button" class="preset-card" data-preset="custom-date-range">
+            <strong>Custom Date Range</strong>
+            <span>Clear register cutoff and select an explicit Date From / Date To window.</span>
           </button>
         </div>
       </div>
@@ -133,16 +133,23 @@
       <div class="card">
         <div class="card-header">
           <h2>Execution Progress</h2>
-          <span id="job-status-badge" class="status-pill status-idle">Idle</span>
+          <div class="console-controls">
+            <input id="log-filter-input" type="search" class="log-filter" placeholder="Filter logs...">
+            <label class="autoscroll-toggle">
+              <input id="opt-autoscroll" type="checkbox" checked>
+              <span>Auto-scroll</span>
+            </label>
+            <span id="job-status-badge" class="status-pill status-idle">Idle</span>
+          </div>
         </div>
         <ol id="stage-stepper" class="stepper">
-          <li class="step" data-stage="extract">1. Extract &amp; Parse</li>
-          <li class="step" data-stage="amazon">2. Filter &amp; Amazon</li>
-          <li class="step" data-stage="categorize">3. Categorize (Gemini)</li>
-          <li class="step" data-stage="validate">4. Validate</li>
-          <li class="step" data-stage="export">5. Export &amp; Clipboard</li>
+          <li class="step" data-stage="extract"><strong>1. Extract &amp; Parse</strong><small class="step-detail">Pending</small></li>
+          <li class="step" data-stage="amazon"><strong>2. Filter &amp; Amazon</strong><small class="step-detail">Pending</small></li>
+          <li class="step" data-stage="categorize"><strong>3. Categorize (Gemini)</strong><small class="step-detail">Pending</small></li>
+          <li class="step" data-stage="validate"><strong>4. Validate</strong><small class="step-detail">Pending</small></li>
+          <li class="step" data-stage="export"><strong>5. Export &amp; Clipboard</strong><small class="step-detail">Pending</small></li>
         </ol>
-        <pre id="job-console" class="console-log">Ready. Select options and click "Run Pipeline" to begin.</pre>
+        <div id="job-console" class="console-log" role="log" aria-live="polite">Ready. Select options and click "Run Pipeline" to begin.</div>
       </div>
     </section>
 
@@ -238,13 +245,14 @@
             personal_soft_filter_exclusions.txt
           </button>
         </div>
-        <p class="muted rule-note">
+        <p id="rule-description" class="muted rule-note">
           Lines starting with <code>#</code> are comments. Editing active rules automatically invalidates
           <code>merchant_cache.json</code> so the next run re-evaluates transactions; comment-only edits preserve the cache.
         </p>
+        <div id="rule-cache-banner" class="toast-banner hidden"></div>
         <textarea id="rule-editor-textarea" class="rule-textarea" rows="14" spellcheck="false" placeholder="Select a rule file to edit..."></textarea>
         <div class="rule-actions">
-          <span id="rule-save-status" class="muted"></span>
+          <span id="rule-save-status" class="muted">Active rules: 0</span>
           <button id="btn-save-rule" type="button" class="btn btn-primary">Save Rule File</button>
         </div>
       </div>

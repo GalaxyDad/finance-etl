@@ -380,6 +380,68 @@ body {
   background: var(--surface-alt);
   font-size: 12.5px;
   font-weight: 500;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.step-detail {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.step.stage-running {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+
+.step.stage-completed {
+  border-color: var(--ok-text);
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+
+.step.stage-warning {
+  border-color: var(--warn-text);
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.step.stage-failed,
+.step.stage-aborted {
+  border-color: var(--err-text);
+  background: var(--err-bg);
+  color: var(--err-text);
+}
+
+.step.stage-skipped {
+  opacity: 0.7;
+}
+
+.console-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.log-filter {
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+}
+
+.autoscroll-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--text-muted);
 }
 
 .console-log {
@@ -390,10 +452,35 @@ body {
   color: #e4e4e7;
   font-family: var(--font-mono);
   font-size: 12px;
-  min-height: 140px;
-  max-height: 360px;
+  min-height: 160px;
+  max-height: 380px;
   overflow: auto;
   white-space: pre-wrap;
+}
+
+.log-line {
+  line-height: 1.45;
+}
+
+.log-line.log-warn {
+  color: #fcd34d;
+}
+
+.log-line.log-err {
+  color: #fca5a5;
+}
+
+.log-line.log-ok {
+  color: #6ee7a0;
+}
+
+.log-line.log-info-accent {
+  color: #7dd3fc;
+}
+
+.log-line.log-heading {
+  color: #c4b5fd;
+  font-weight: 600;
 }
 
 .drop-zone {
