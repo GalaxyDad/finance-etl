@@ -1,6 +1,7 @@
 import http.client
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -174,6 +175,7 @@ def test_macos_app_install_plutil_launch_and_uninstall(tmp_path: Path):
 
     bundle = apps_dest / "Finance ETL.app"
     plist = bundle / "Contents" / "Info.plist"
+    icon = bundle / "Contents" / "Resources" / "AppIcon.icns"
     launcher = bundle / "Contents" / "MacOS" / "finance-etl-launcher"
 
     try:
@@ -187,8 +189,13 @@ def test_macos_app_install_plutil_launch_and_uninstall(tmp_path: Path):
         )
         assert bundle.is_dir(), res_install.stdout
         assert plist.is_file()
+        assert icon.is_file() and icon.stat().st_size > 0
         assert launcher.is_file()
         assert os.access(launcher, os.X_OK)
+
+        plist_text = plist.read_text(encoding="utf-8")
+        assert "<key>CFBundleIconFile</key>" in plist_text
+        assert "<string>AppIcon</string>" in plist_text
 
         # Validate Info.plist with macOS plutil
         res_lint = subprocess.run(
@@ -241,7 +248,50 @@ def test_macos_app_install_plutil_launch_and_uninstall(tmp_path: Path):
         _run_ui(["--repo-root", str(isolated_workspace), "--stop"])
 
 
-# 7. run.sh Backward Compatibility
+# 7. Bash 3.2 (/bin/bash) Regression: Launcher with Zero Arguments (Empty ARGS)
+def test_macos_launcher_bin_bash_zero_args(tmp_path: Path):
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "scripts").mkdir(parents=True)
+    shutil.copy2(MACOS_APP_SH, fake_repo / "scripts" / "macos_app.sh")
+
+    marker = tmp_path / "ui_called.txt"
+    fake_ui = fake_repo / "ui.sh"
+    fake_ui.write_text(
+        f"#!/bin/bash\necho \"argc=$#\" > \"{marker}\"\n",
+        encoding="utf-8",
+    )
+    fake_ui.chmod(0o755)
+
+    apps_dest = tmp_path / "Applications"
+    clean_env = {
+        "HOME": str(tmp_path),
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
+        "FINANCE_ETL_HEADLESS": "1",
+    }
+
+    subprocess.run(
+        ["/bin/bash", str(fake_repo / "scripts" / "macos_app.sh"), "install", "--dest", str(apps_dest)],
+        cwd=str(fake_repo),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    launcher = apps_dest / "Finance ETL.app" / "Contents" / "MacOS" / "finance-etl-launcher"
+    res = subprocess.run(
+        ["/bin/bash", str(launcher)],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res.returncode == 0, f"Launcher failed under /bin/bash: {res.stdout}\n{res.stderr}"
+    assert "unbound variable" not in res.stderr
+    assert marker.read_text(encoding="utf-8").strip() == "argc=0"
+
+
+# 8. run.sh Backward Compatibility
 def test_run_sh_untouched():
     res = subprocess.run(
         ["git", "diff", "--", "run.sh"],
