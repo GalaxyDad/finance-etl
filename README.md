@@ -16,6 +16,7 @@ This project is a local Python ETL (Extract, Transform, Load) pipeline designed 
   - [Visual Control Panel](#visual-control-panel)
   - [Guided File Intake & Live Inventory](#guided-file-intake--live-inventory)
   - [In-App Rule & Hint Editor](#in-app-rule--hint-editor)
+  - [Workflow & Guide Tab](#workflow--guide-tab)
   - [Local-Only Security Model](#local-only-security-model)
 - [Amazon Data & Personal Filtering](#amazon-data--personal-filtering)
   - [How to Request Amazon Data (Amazon.ca)](#how-to-request-amazon-data-amazonca)
@@ -68,7 +69,7 @@ finance-etl/
 │       ├── rules.py                      # Allowlisted .txt rule editor with automatic merchant cache sync
 │       ├── runner.py                     # Single-flight subprocess runner with os.pipe() progress telemetry & SSE broker
 │       ├── server.py                     # Multi-threaded 127.0.0.1 HTTP/SSE server with automatic idle shutdown
-│       └── static/                       # Unbundled vanilla HTML5, CSS, and ES2022 frontend (zero external URLs)
+│       └── static/                       # Unbundled vanilla HTML5, CSS, and ES2022 frontend (zero external subresources)
 ├── scripts/
 │   └── macos_app.sh                      # Installer/uninstaller for ~/Applications/Finance ETL.app
 ├── tests/                                # Pytest test suite (ETL, Amazon, UI security/intake/rules/runner/launcher/E2E)
@@ -215,11 +216,15 @@ The server reuses a single live instance across launches and **automatically shu
 - Edit `category_hints.txt`, `personal_soft_filter_keywords.txt`, and `personal_soft_filter_exclusions.txt` directly in the browser with active-rule counters and automatic template creation.
 - Editing active rules immediately invalidates `data/reference/merchant_cache.json` and updates `.keywords_hash` so even an immediate `--dry-run` reflects the updated API call count; comment-only or whitespace-only edits preserve the cache.
 
+### Workflow & Guide Tab
+- Built-in 4-step monthly reference guide covering bank statement exports (Rogers CC, Simplii, headerless CIBC, and Wealthsimple's `Profile -> Documents -> Generate document -> Custom activity statement -> Download CSV` flow), Amazon.ca privacy data requests (`amazon.ca/privacy/data-request`, verification email, `.zip` extraction from `Retail.OrderHistory.1`, and fallback behavior), staging CSVs & tuning `.txt` rules, and the dry-run -> incremental run -> 13-column TSV Google Sheets review & register sync loop.
+- Includes quick-jump buttons into **File Intake & Inventory**, **Rules & Hints**, and **Control Panel** presets, plus safe `target="_blank" rel="noopener noreferrer"` portal links.
+
 ### Local-Only Security Model
 - **Strict Loopback Binding**: Refuses any bind address other than `127.0.0.1` on an ephemeral port (`127.0.0.1:0`) and validates `client_address == "127.0.0.1"`.
 - **DNS Rebinding Defense**: Rejects any request whose `Host` header does not exactly match `127.0.0.1:<port>` (`403 Forbidden`).
 - **Session & CSRF Protection**: Uses a per-boot 256-bit `bootstrap_token` stored in `0600` `.runtime/ui_server.json` (inside `0700` `.runtime/`) exchanged at `/launch?token=...` for an `HttpOnly; SameSite=Strict` session cookie, plus mandatory `X-CSRF-Token`, `Origin`, and `Sec-Fetch-Site` validation on all mutating endpoints with zero CORS headers.
-- **Strict CSP & Path Confinement**: Enforces `default-src 'none'` CSP (zero external URLs/CDNs), rejects path traversal, dotfiles (`.env`), and symlinks via `SafePathPolicy`, performs atomic temp-file writes, and runs all subprocesses with `shell=False`.
+- **Strict CSP & Path Confinement**: Enforces `default-src 'none'` CSP (zero external scripts, styles, fonts, images, or API calls; external portal links in the Workflow & Guide tab open safely with `target="_blank" rel="noopener noreferrer"`), rejects path traversal, dotfiles (`.env`), and symlinks via `SafePathPolicy`, performs atomic temp-file writes, and runs all subprocesses with `shell=False`.
 
 ## Amazon Data & Personal Filtering
 

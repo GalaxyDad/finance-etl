@@ -7,8 +7,9 @@ import shutil
 import stat
 import threading
 import time
+from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import polars as pl
 
@@ -149,6 +150,51 @@ REFUND_DETAILS_CSV = (
 ).encode("utf-8")
 
 
+class _E2EHTMLCSPAuditor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._in_script = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_l = tag.lower()
+        attr_map = {k.lower(): v for k, v in attrs}
+        assert "style" not in attr_map
+        assert not any(k.startswith("on") for k in attr_map)
+        assert tag_l not in {"style", "base", "iframe"}
+        if tag_l == "script":
+            self._in_script = True
+            assert (attr_map.get("src") or "").startswith("/static/")
+        if tag_l == "link":
+            assert (attr_map.get("href") or "").startswith("/static/")
+        for sub_attr in ("src", "action", "poster", "data", "srcset", "formaction"):
+            val = (attr_map.get(sub_attr) or "").strip().lower()
+            assert not (val.startswith("http://") or val.startswith("https://") or val.startswith("//"))
+        if tag_l == "a":
+            href = (attr_map.get("href") or "").strip()
+            if href.lower().startswith("https://"):
+                assert attr_map.get("target") == "_blank"
+                rel_tokens = set((attr_map.get("rel") or "").lower().split())
+                assert {"noopener", "noreferrer"}.issubset(rel_tokens)
+                assert urlsplit(href).hostname in {
+                    "www.rogersbank.com",
+                    "www.simplii.com",
+                    "www.cibconline.cibc.com",
+                    "my.wealthsimple.com",
+                    "help.wealthsimple.com",
+                    "www.amazon.ca",
+                }
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "script":
+            self._in_script = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_script:
+            assert not data.strip()
+        assert "http://" not in data.lower()
+        assert "https://" not in data.lower()
+
+
 def test_full_e2e_user_journey_over_http_and_sse(tmp_path: Path, monkeypatch):
     # Prepare isolated workspace copy containing src/ so subprocesses run fully isolated
     workspace = tmp_path / "workspace"
@@ -192,7 +238,12 @@ def test_full_e2e_user_journey_over_http_and_sse(tmp_path: Path, monkeypatch):
                 assert asset_headers.get(sec_k) == sec_v
             text = asset_bytes.decode("utf-8")
             assert "http://" not in text.lower()
-            assert "https://" not in text.lower()
+            if asset_path == "/":
+                auditor = _E2EHTMLCSPAuditor()
+                auditor.feed(text)
+                auditor.close()
+            else:
+                assert "https://" not in text.lower()
 
         # 2. Full Guided File Intake Journey (all 5 bank + 4 reference CSVs)
         uploads = [

@@ -74,6 +74,25 @@
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
 
+  document.querySelectorAll("[data-goto-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const targetTab = btn.dataset.gotoTab;
+      const targetRule = btn.dataset.gotoRule;
+      const targetPreset = btn.dataset.gotoPreset;
+      if (targetRule) {
+        activeRuleId = targetRule;
+        if (ruleCacheBanner) ruleCacheBanner.classList.add("hidden");
+      }
+      if (targetTab) {
+        switchTab(targetTab);
+      }
+      if (targetPreset) {
+        applyPreset(targetPreset);
+      }
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    });
+  });
+
   // --- Header Quick Actions ---
   const btnCopyClipboard = document.getElementById("btn-copy-clipboard");
   if (btnCopyClipboard) {
