@@ -37,6 +37,9 @@
       <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="rules-hints">
         Rules &amp; Hints
       </button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="workflow-guide">
+        Workflow &amp; Guide
+      </button>
     </nav>
   </header>
 
@@ -254,6 +257,298 @@
         <div class="rule-actions">
           <span id="rule-save-status" class="muted">Active rules: 0</span>
           <button id="btn-save-rule" type="button" class="btn btn-primary">Save Rule File</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 4: Workflow & Guide -->
+    <section id="tab-workflow-guide" class="tab-panel" role="tabpanel">
+      <div class="card">
+        <div class="card-header">
+          <h2>Monthly End-to-End Workflow</h2>
+          <span class="muted">Evergreen guide reflecting the current ETL pipeline and local UI behavior</span>
+        </div>
+        <div class="guide-overview-grid">
+          <div class="guide-overview-step">
+            <span class="badge badge-info">Step 1</span>
+            <strong>Export Bank Statements</strong>
+            <small>Download CSVs from Rogers CC, Simplii, CIBC (headerless), and Wealthsimple.</small>
+          </div>
+          <div class="guide-overview-step">
+            <span class="badge badge-info">Step 2</span>
+            <strong>Request Amazon.ca Data</strong>
+            <small>Submit privacy data request, confirm email, unzip, and extract order/refund CSVs.</small>
+          </div>
+          <div class="guide-overview-step">
+            <span class="badge badge-info">Step 3</span>
+            <strong>Stage Files &amp; Tune Rules</strong>
+            <small>Drop CSVs in File Intake &amp; Inventory and adjust hints or soft-filter rules.</small>
+          </div>
+          <div class="guide-overview-step">
+            <span class="badge badge-info">Step 4</span>
+            <strong>Run, Review &amp; Sync</strong>
+            <small>Dry-run preview, full incremental run, paste TSV to Google Sheets, and sync register.</small>
+          </div>
+        </div>
+      </div>
+
+      <!-- Section 1: Exporting Bank Statements -->
+      <div class="card">
+        <div class="card-header">
+          <h2>1. Exporting Bank Statements</h2>
+          <span class="badge badge-neutral">5 Supported Bank Schemas</span>
+        </div>
+        <p class="muted guide-intro">
+          The ETL matches raw bank CSVs by filename pattern first and falls back to header-signature auto-detection
+          (except headerless CIBC files). Pending, declined, and cancelled rows are filtered automatically
+          (<code>Activity Status</code> in Rogers CC; <code>status</code> in Wealthsimple). Overlapping date exports are
+          safely deduplicated using <code>Reference Number</code> for Rogers CC and occurrence indexing for other accounts
+          so legitimate identical same-day purchases are preserved.
+        </p>
+
+        <div class="guide-bank-grid">
+          <article class="guide-subcard">
+            <div class="guide-subcard-header">
+              <h3>Rogers Credit Card (<code>rogers_cc</code>)</h3>
+              <a href="https://www.rogersbank.com" target="_blank" rel="noopener noreferrer" class="guide-link">Rogers Bank Portal</a>
+            </div>
+            <ol class="guide-steps">
+              <li>Sign in at Rogers Bank and open your Rogers Mastercard account.</li>
+              <li>Navigate to <strong>Activity / Transactions</strong> and choose your statement period or date range.</li>
+              <li>Select <strong>Download / Export CSV</strong>.</li>
+            </ol>
+            <p class="guide-meta">
+              <strong>File &amp; Schema:</strong> <code>rogers_transactions*.csv</code> (header-auto-detected). Expects
+              <code>Date</code>, <code>Activity Status</code>, <code>Merchant Name</code> (or <code>Details</code>),
+              <code>Amount</code>, and <code>Reference Number</code>. Automatically excludes <code>PENDING</code> and <code>DECLINED</code> rows.
+            </p>
+          </article>
+
+          <article class="guide-subcard">
+            <div class="guide-subcard-header">
+              <h3>Simplii Financial (<code>simplii</code>)</h3>
+              <a href="https://www.simplii.com" target="_blank" rel="noopener noreferrer" class="guide-link">Simplii Financial</a>
+            </div>
+            <ol class="guide-steps">
+              <li>Sign on to Simplii Financial online banking and open your chequing or savings account.</li>
+              <li>Open <strong>Transactions</strong> and select the date range to export.</li>
+              <li>Click <strong>Download Transactions</strong> and choose <strong>CSV</strong>.</li>
+            </ol>
+            <p class="guide-meta">
+              <strong>File &amp; Schema:</strong> <code>simplii*.csv</code> (header-auto-detected). Expects
+              <code>Date</code>, <code>Transaction Details</code>, <code>Funds Out</code>, and <code>Funds In</code>.
+            </p>
+          </article>
+
+          <article class="guide-subcard">
+            <div class="guide-subcard-header">
+              <h3>CIBC Bank — Headerless CSV (<code>cibc</code>)</h3>
+              <a href="https://www.cibconline.cibc.com/" target="_blank" rel="noopener noreferrer" class="guide-link">CIBC Online Banking</a>
+            </div>
+            <ol class="guide-steps">
+              <li>Sign on to CIBC Online Banking and select your CIBC bank account or credit card.</li>
+              <li>Click <strong>Download Transactions</strong>, select your date range, and choose <strong>CSV</strong> format.</li>
+              <li>Save the exported file (it contains transaction rows only, with no header row).</li>
+            </ol>
+            <p class="guide-meta">
+              <strong>File &amp; Schema:</strong> <strong>Headerless 5-column CSV</strong> (<code>Date</code>,
+              <code>Transaction Details</code>, <code>Debit</code>, <code>Credit</code>, <code>Card</code>). Files in
+              <code>data/raw/</code> must start with <code>cibc</code>; uploading under any generic filename in
+              <strong>File Intake &amp; Inventory</strong> automatically detects the 5-column layout and prefixes <code>cibc_</code>.
+            </p>
+          </article>
+
+          <article class="guide-subcard">
+            <div class="guide-subcard-header">
+              <h3>Wealthsimple — Chequing &amp; Credit Card</h3>
+              <div class="guide-link-group">
+                <a href="https://my.wealthsimple.com/app/login" target="_blank" rel="noopener noreferrer" class="guide-link">my.wealthsimple.com</a>
+                <a href="https://help.wealthsimple.com/hc/en-ca/articles/35654428540571-Request-a-custom-statement" target="_blank" rel="noopener noreferrer" class="guide-link">Custom Statement Guide</a>
+              </div>
+            </div>
+            <div class="guide-nav-path" aria-label="Wealthsimple Navigation Path">
+              <span>my.wealthsimple.com</span>
+              <span aria-hidden="true">-&gt;</span>
+              <span>Profile</span>
+              <span aria-hidden="true">-&gt;</span>
+              <span>Documents</span>
+              <span aria-hidden="true">-&gt;</span>
+              <span>Generate document</span>
+              <span aria-hidden="true">-&gt;</span>
+              <span>Custom activity statement</span>
+              <span aria-hidden="true">-&gt;</span>
+              <span>Download CSV</span>
+            </div>
+            <ol class="guide-steps">
+              <li>Log in at <strong>my.wealthsimple.com</strong> and open <strong>Profile -&gt; Documents -&gt; Generate document</strong>.</li>
+              <li>Select <strong>Custom activity statement</strong>, choose the <strong>time period</strong> and <strong>account</strong> (Chequing or Credit Card), and click <strong>Download CSV</strong>.</li>
+            </ol>
+            <p class="guide-meta">
+              <strong>Chequing (<code>wealthsimple_activities</code>):</strong> <code>chequing-activities*.csv</code>
+              (<code>transaction_date</code>, <code>transaction_type</code>, <code>transaction_sub_type</code>, <code>status</code>, <code>payee</code>, <code>amount</code>).<br>
+              <strong>Credit Card (<code>wealthsimple_credit</code>):</strong> <code>credit-card-activities*.csv</code>
+              (<code>transaction_date</code>, <code>transaction_type</code>, <code>status</code>, <code>merchant</code>, <code>amount</code>).<br>
+              Both are header-auto-detected, strip trailing <code>As of ...</code> footer lines, and skip <code>pending</code>, <code>declined</code>, and <code>cancelled</code> rows. Legacy <code>Wallet-*.csv</code> files are ignored with a warning.
+            </p>
+          </article>
+        </div>
+      </div>
+
+      <!-- Section 2: Requesting & Extracting Amazon.ca Data -->
+      <div class="card">
+        <div class="card-header">
+          <h2>2. Requesting &amp; Extracting Amazon.ca Data</h2>
+          <div class="guide-link-group">
+            <a href="https://www.amazon.ca" target="_blank" rel="noopener noreferrer" class="guide-link">Amazon.ca</a>
+            <a href="https://www.amazon.ca/privacy/data-request" target="_blank" rel="noopener noreferrer" class="guide-link">amazon.ca/privacy/data-request</a>
+          </div>
+        </div>
+        <p class="muted guide-intro">
+          Amazon phased out instant retail order history CSV downloads, so itemized order and refund exports must be requested via Amazon's Data &amp; Privacy portal.
+        </p>
+        <ol class="guide-steps">
+          <li>
+            <strong>Submit Data Request:</strong> Sign in to Amazon.ca on a desktop browser and go to
+            <strong>Accounts &amp; Lists -&gt; Your Account -&gt; Data and Privacy -&gt; Request your information</strong>
+            (or open <strong>amazon.ca/privacy/data-request</strong> directly). In the category dropdown, choose
+            <strong>Your Orders</strong> and click <strong>Submit Request</strong>.
+          </li>
+          <li>
+            <strong>Confirm the Verification Email (Required):</strong> Open the immediate automated security email from Amazon and click the confirmation link/button. <em>If you skip this step, Amazon cancels the request.</em>
+          </li>
+          <li>
+            <strong>Download the <code>.zip</code> Archive:</strong> Once prepared (typically within a few hours to 24 hours), open Amazon's ready-for-download email and save the <code>.zip</code> archive.
+          </li>
+          <li>
+            <strong>Extract from <code>Retail.OrderHistory.1</code>:</strong> Unzip the downloaded archive, open the
+            <code>Retail.OrderHistory.1</code> (or <code>Your Orders</code>) folder, and extract:
+            <ul>
+              <li><code>Order History.csv</code> — shipments, <code>Product Name</code>, <code>Total Amount</code>, <code>Original Quantity</code>, and <code>Ship Date</code>.</li>
+              <li><code>Refund Details.csv</code> — returns/adjustments with <code>Order ID</code>, <code>Refund Date</code>, <code>Refund Amount</code>, and <code>Reversal Status</code>.</li>
+            </ul>
+            Upload both <code>.csv</code> files in <strong>File Intake &amp; Inventory</strong> (note: <code>.zip</code> archives are rejected directly — always unzip first).
+          </li>
+        </ol>
+
+        <div class="guide-callout guide-callout-info">
+          <strong>Reconciliation &amp; Fallback Behavior:</strong>
+          Bank Amazon debits and credits are matched against shipments and deduplicated refunds within a
+          <code>-3</code> to <code>+7</code> day posting window and up to <code>$0.05</code> tax-rounding tolerance (absorbing cent residuals into the final line item). Matched rows expand into product titles with <code>"Amazon"</code> or <code>"Amazon Refund"</code> in <code>Note</code>; full-item refunds and their matching purchases are marked <code>Suggested Filter = "Yes"</code> (<code>"Refunded Item"</code>), while cross-period refunds for prior shared register orders remain unfiltered (<code>"No"</code>).<br>
+          <strong>If Amazon exports are not refreshed:</strong> The pipeline will <strong>not</strong> fail or crash. Any unmatched Amazon bank charges safely remain generic (e.g., <code>AMZN Mktp CA</code>), keep <code>Note = "Amazon"</code>, fall back to standard Gemini categorization, and appear in the <strong>Pre-Paste Review Digest</strong> as unexpanded Amazon charges.
+        </div>
+      </div>
+
+      <!-- Section 3: Staging Files & Tuning Rules -->
+      <div class="card">
+        <div class="card-header">
+          <h2>3. Staging Files &amp; Tuning Rules</h2>
+          <div class="guide-actions">
+            <button type="button" class="btn btn-secondary btn-sm" data-goto-tab="file-intake">Open File Intake &amp; Inventory</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-goto-tab="rules-hints">Open Rules &amp; Hints</button>
+          </div>
+        </div>
+
+        <div class="guide-bank-grid">
+          <article class="guide-subcard">
+            <h3>Staging CSVs in File Intake &amp; Inventory</h3>
+            <ol class="guide-steps">
+              <li>Open <strong>File Intake &amp; Inventory</strong> and drag-and-drop or browse one or more <code>.csv</code> files (max 25 MB each).</li>
+              <li>
+                The intake router automatically validates UTF-8 CSV headers/columns and routes:
+                <ul>
+                  <li>Bank statements -&gt; <code>data/raw/</code> (generic headerless CIBC files are auto-prefixed with <code>cibc_</code>).</li>
+                  <li><code>Order History.csv</code>, <code>Refund Details.csv</code>, <code>Jenn Mike Finance Tracker - Categories.csv</code>, and <code>Jenn Mike Finance Tracker - Mike Transaction Register.csv</code> -&gt; <code>data/reference/</code>.</li>
+                </ul>
+              </li>
+              <li>If a target filename already exists, an overwrite confirmation dialog (<strong>Replace File</strong> vs <strong>Skip</strong>) displays existing size and timestamp before atomically replacing.</li>
+              <li>Verify in the <strong>Staged Raw Bank CSVs</strong> and <strong>Reference Datasets</strong> tables that all files are recognized and date coverage matches expectations.</li>
+            </ol>
+          </article>
+
+          <article class="guide-subcard">
+            <h3>Tuning Semantic Rules in Rules &amp; Hints</h3>
+            <p class="muted">
+              Each rule file lives in <code>data/reference/</code>, supports <code>#</code> comments and one active instruction per line, and auto-creates a starter template if missing:
+            </p>
+            <ul class="guide-rule-list">
+              <li>
+                <strong><code>category_hints.txt</code></strong> — Semantic instructions prioritized by Gemini when selecting an allowed category from <code>Categories.csv</code> (e.g., mapping a merchant pattern to a specific category).
+              </li>
+              <li>
+                <strong><code>personal_soft_filter_keywords.txt</code></strong> — Keywords or semantic concepts (e.g., <code>Art supplies</code>) combined with the Amazon Personal Items Profile to set <code>Suggested Filter = "Yes"</code> across all accounts.
+              </li>
+              <li>
+                <strong><code>personal_soft_filter_exclusions.txt</code></strong> — Concepts (e.g., <code>Groceries</code>) that must <strong>never</strong> be soft-filtered as personal items, even if they overlap a keyword or profile item.
+              </li>
+            </ul>
+            <div class="guide-callout guide-callout-warn">
+              <strong>Automatic Cache Sync:</strong> Saving changes to active rule lines immediately invalidates
+              <code>data/reference/merchant_cache.json</code> and updates <code>.keywords_hash</code> so even an immediate dry-run reflects updated API calls needed. Comment-only, whitespace-only, or line-reorder saves preserve the cache.
+            </div>
+          </article>
+        </div>
+      </div>
+
+      <!-- Section 4: Running, Reviewing & Syncing -->
+      <div class="card">
+        <div class="card-header">
+          <h2>4. Running, Reviewing &amp; Syncing Back</h2>
+          <div class="guide-actions">
+            <button type="button" class="btn btn-secondary btn-sm" data-goto-tab="control-panel" data-goto-preset="dry-run-incremental">Load Dry-Run Preview</button>
+            <button type="button" class="btn btn-primary btn-sm" data-goto-tab="control-panel" data-goto-preset="incremental-run">Load Full Incremental Run</button>
+          </div>
+        </div>
+
+        <ol class="guide-steps">
+          <li>
+            <strong>Run Dry-Run Preview First:</strong> In <strong>Control Panel</strong>, click
+            <strong>Incremental Dry-Run Preview</strong> (<code>--since-last-register --lookback-days 3 --dry-run</code>) and click <strong>Run Pipeline</strong>. This makes zero Gemini API calls and writes no files. Confirm <strong>Pre-Flight Account Coverage</strong>, the last register date, and <strong>API Calls Needed</strong> in the log.
+          </li>
+          <li>
+            <strong>Execute Full Incremental Run:</strong> Click <strong>Full Incremental Run</strong>
+            (<code>--since-last-register --lookback-days 3</code>). The 3-day lookback anti-joins against <code>Mike Transaction Register.csv</code> so late-settling transactions previously <code>PENDING</code> are recovered without duplicating already-reconciled entries.
+            <ul>
+              <li>Check <code>--archive-raw</code> if you want successfully parsed raw CSVs moved into <code>data/raw/archive/&lt;timestamp&gt;/</code> after export (skipped automatically if parsing or validation reports issues).</li>
+              <li>Check <code>--abort-on-validation-failure</code> to block writing output if multi-stage balance/row/taxonomy validation fails.</li>
+            </ul>
+          </li>
+          <li>
+            <strong>Monitor Stages &amp; Pre-Paste Review Digest:</strong> Watch the 5 live stages
+            (<code>Extract &amp; Parse</code> -&gt; <code>Filter &amp; Amazon</code> -&gt; <code>Categorize (Gemini)</code> in 50-merchant batches with incremental cache saves and automatic model fallback -&gt; <code>Validate</code> -&gt; <code>Export &amp; Clipboard</code>). Inspect the <strong>Post-Run Summary</strong> and <strong>Pre-Paste Review Digest</strong> for unexpanded Amazon charges, Gemini flags, and top soft-filtered expenses (<code>&gt;= $25</code>).
+          </li>
+          <li>
+            <strong>Paste Headerless 13-Column TSV into Google Sheets:</strong> Every full run writes
+            <code>data/processed/consolidated_ledger_&lt;timestamp&gt;_&lt;id&gt;.csv</code>, updates <code>consolidated_ledger_latest.csv</code> (retaining the last 3 runs by default via <code>--keep-last</code>), and copies headerless 13-column TSV rows to your macOS clipboard via <code>pbcopy</code> (unless <code>--no-clipboard</code> is checked). You can re-copy anytime with <strong>Copy Latest Output to Clipboard</strong> in the top bar, then press <code>Cmd+V</code> into the <strong>Jenn Mike Finance Tracker</strong> Google Sheet.
+          </li>
+          <li>
+            <strong>Review Flags &amp; Soft Filters in the Sheet:</strong>
+            <ul>
+              <li>Filter <code>Suggested Filter = "Yes"</code> to verify personal items, refunded items, credit card payments, and paired cross-account transfers (<code>Matched Transfer (&lt;Account A&gt; &lt;-&gt; &lt;Account B&gt;)</code>). External income (payroll, salary, interest, bank bonuses) is explicitly protected from soft-filtering.</li>
+              <li>Review non-empty <code>LLM Categorization Flag</code> entries (and any <code>UNCATEGORIZED</code> rows) where Gemini noted uncertainty.</li>
+            </ul>
+          </li>
+          <li>
+            <strong>Sync Updated Register Back:</strong> After finalizing your categories and filtered rows in <strong>Jenn Mike Finance Tracker</strong>, export the updated register tab as CSV and drop it into <strong>File Intake &amp; Inventory</strong> (confirming <strong>Replace File</strong> to update <code>data/reference/Jenn Mike Finance Tracker - Mike Transaction Register.csv</code>). This advances the <code>--since-last-register</code> cutoff and keeps few-shot LLM examples and the Amazon Personal Items Profile fresh for next month.
+          </li>
+        </ol>
+
+        <div class="guide-callout guide-callout-info">
+          <strong>Strict 13-Column Output Schema (Headerless TSV Order):</strong>
+          <ol class="guide-schema-list">
+            <li><code>Year Month</code> (Blank)</li>
+            <li><code>Date</code> (<code>YYYY-MM-DD</code>)</li>
+            <li><code>Transaction Details</code> (Merchant / itemized Amazon product)</li>
+            <li><code>Amount</code> (Float: Expense positive, Income negative)</li>
+            <li><code>Category</code> (From <code>Categories.csv</code>)</li>
+            <li><code>Account</code> (Source account)</li>
+            <li><code>Note</code> (Blank, <code>Amazon</code>, or <code>Amazon Refund</code>)</li>
+            <li><code>Reporting Category</code> (Blank)</li>
+            <li><code>Categorization Explanation</code> (&lt;= 10 words)</li>
+            <li><code>LLM Categorization Flag</code> (3–5 words if uncertain)</li>
+            <li><code>Suggested Filter</code> (<code>Yes</code> or <code>No</code>)</li>
+            <li><code>Filter Reason</code> (Context if <code>Yes</code>)</li>
+            <li><code>Additional Row Notes</code> (Blank)</li>
+          </ol>
         </div>
       </div>
     </section>

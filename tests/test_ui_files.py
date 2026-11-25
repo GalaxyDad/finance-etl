@@ -1,9 +1,10 @@
 import http.client
 import json
 import threading
+from html.parser import HTMLParser
 from pathlib import Path
 from unittest.mock import patch
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import pytest
 
@@ -414,7 +415,82 @@ def test_clipboard_recopy_utility(tmp_path: Path):
         _stop_server(server, thread)
 
 
-# 6. Frontend Static Delivery (zero external URLs + strict CSP)
+ALLOWED_PORTAL_HOSTS: frozenset[str] = frozenset(
+    {
+        "www.rogersbank.com",
+        "www.simplii.com",
+        "www.cibconline.cibc.com",
+        "my.wealthsimple.com",
+        "help.wealthsimple.com",
+        "www.amazon.ca",
+    }
+)
+
+
+class _StrictHTMLCSPAuditor(HTMLParser):
+    """Verify strict default-src 'none' compliance and safe external anchor attributes."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.external_links: list[tuple[str, dict[str, str | None]]] = []
+        self._in_style = False
+        self._in_script = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_l = tag.lower()
+        attr_map = {k.lower(): v for k, v in attrs}
+
+        assert "style" not in attr_map, f"Inline style attribute forbidden by CSP on <{tag_l}>"
+        for k in attr_map:
+            assert not k.startswith("on"), f"Inline event handler {k!r} forbidden by CSP on <{tag_l}>"
+
+        assert tag_l not in {"style", "base", "iframe"}, f"Tag <{tag_l}> forbidden by CSP policy"
+
+        if tag_l == "script":
+            self._in_script = True
+            src = attr_map.get("src") or ""
+            assert src.startswith("/static/") and "://" not in src, f"Script src must be local /static/: {src!r}"
+
+        if tag_l == "link":
+            href = attr_map.get("href") or ""
+            assert href.startswith("/static/") and "://" not in href, f"Link href must be local /static/: {href!r}"
+
+        for sub_attr in ("src", "action", "poster", "data", "srcset", "formaction"):
+            val = attr_map.get(sub_attr)
+            if val is not None:
+                val_l = val.strip().lower()
+                assert not (
+                    val_l.startswith("http://") or val_l.startswith("https://") or val_l.startswith("//")
+                ), f"External subresource URL forbidden in {sub_attr}: {val!r}"
+
+        if tag_l == "a":
+            href = (attr_map.get("href") or "").strip()
+            href_l = href.lower()
+            assert not href_l.startswith("http://"), f"Insecure http:// link forbidden: {href!r}"
+            assert not href_l.startswith("javascript:"), f"javascript: link forbidden: {href!r}"
+            if href_l.startswith("https://"):
+                parsed = urlsplit(href)
+                assert parsed.hostname in ALLOWED_PORTAL_HOSTS, f"Unexpected external host: {parsed.hostname!r}"
+                assert attr_map.get("target") == "_blank", f"External link missing target='_blank': {href!r}"
+                rel_tokens = set((attr_map.get("rel") or "").lower().split())
+                assert {"noopener", "noreferrer"}.issubset(
+                    rel_tokens
+                ), f"External link missing rel='noopener noreferrer': {href!r}"
+                self.external_links.append((href, attr_map))
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_l = tag.lower()
+        if tag_l == "script":
+            self._in_script = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_script:
+            assert not data.strip(), "Inline <script> body forbidden by CSP"
+        assert "http://" not in data.lower(), f"Raw http:// text found in HTML: {data!r}"
+        assert "https://" not in data.lower(), f"Raw https:// text found in HTML: {data!r}"
+
+
+# 6. Frontend Static Delivery (zero external subresources + strict CSP)
 def test_frontend_static_delivery_and_zero_external_urls(tmp_path: Path):
     server, thread = _start_server(tmp_path)
     try:
@@ -436,6 +512,80 @@ def test_frontend_static_delivery_and_zero_external_urls(tmp_path: Path):
                 assert headers.get(name) == expected
             text = body.decode("utf-8")
             assert "http://" not in text.lower(), f"External http:// URL found in {path}"
-            assert "https://" not in text.lower(), f"External https:// URL found in {path}"
+            if path == "/":
+                auditor = _StrictHTMLCSPAuditor()
+                auditor.feed(text)
+                auditor.close()
+                assert len(auditor.external_links) >= 1
+            else:
+                assert "https://" not in text.lower(), f"External https:// URL found in {path}"
+    finally:
+        _stop_server(server, thread)
+
+
+# 7. Workflow & Guide Tab Content & Safe External Portal Links
+def test_workflow_guide_tab_content_and_safe_links(tmp_path: Path):
+    server, thread = _start_server(tmp_path)
+    try:
+        cookie_pair, _ = _bootstrap_session(server)
+        status, headers, body = _raw_request(
+            server.server_port,
+            "GET",
+            "/",
+            headers={"Cookie": cookie_pair},
+        )
+        assert status == 200
+        for name, expected in SECURITY_HEADERS.items():
+            assert headers.get(name) == expected
+
+        html = body.decode("utf-8")
+        auditor = _StrictHTMLCSPAuditor()
+        auditor.feed(html)
+        auditor.close()
+
+        expected_urls = {
+            "https://www.rogersbank.com",
+            "https://www.simplii.com",
+            "https://www.cibconline.cibc.com/",
+            "https://my.wealthsimple.com/app/login",
+            "https://help.wealthsimple.com/hc/en-ca/articles/35654428540571-Request-a-custom-statement",
+            "https://www.amazon.ca",
+            "https://www.amazon.ca/privacy/data-request",
+        }
+        found_urls = {href for href, _ in auditor.external_links}
+        assert expected_urls.issubset(found_urls)
+
+        for required_snippet in (
+            'data-tab="workflow-guide"',
+            'id="tab-workflow-guide"',
+            "rogers_transactions*.csv",
+            "simplii*.csv",
+            "cibc_",
+            "my.wealthsimple.com",
+            "Profile",
+            "Documents",
+            "Generate document",
+            "Custom activity statement",
+            "Download CSV",
+            "amazon.ca/privacy/data-request",
+            "Your Orders",
+            "confirmation link",
+            "Retail.OrderHistory.1",
+            "Order History.csv",
+            "Refund Details.csv",
+            "If Amazon exports are not refreshed",
+            "category_hints.txt",
+            "personal_soft_filter_keywords.txt",
+            "personal_soft_filter_exclusions.txt",
+            "Incremental Dry-Run Preview",
+            "Full Incremental Run",
+            "--archive-raw",
+            "13-column TSV",
+            "Jenn Mike Finance Tracker",
+            "Suggested Filter",
+            "LLM Categorization Flag",
+            "Jenn Mike Finance Tracker - Mike Transaction Register.csv",
+        ):
+            assert required_snippet in html, f"Missing Workflow & Guide snippet: {required_snippet!r}"
     finally:
         _stop_server(server, thread)
