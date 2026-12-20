@@ -447,6 +447,23 @@ def test_full_e2e_user_journey_over_http_and_sse(tmp_path: Path, monkeypatch):
         assert len(tsv_lines) == len(out_df) + 1
         assert tsv_lines[0].split("\t") == EXPECTED_LEDGER_COLUMNS
         assert len(tsv_lines[1].split("\t")) == 13
+
+        # 7. Verify Review Workbench, Cache Inspector, Run History & Diff endpoints
+        status, _, rev_body = _raw_request(port, "GET", "/api/output/latest", headers={"Cookie": cookie_pair})
+        assert status == 200
+        assert json.loads(rev_body.decode("utf-8"))["summary"]["total"] == len(out_df)
+
+        status, _, cache_body = _raw_request(port, "GET", "/api/cache", headers={"Cookie": cookie_pair})
+        assert status == 200
+        assert json.loads(cache_body.decode("utf-8"))["total_count"] >= 1
+
+        status, _, hist_body = _raw_request(port, "GET", "/api/runs/history", headers={"Cookie": cookie_pair})
+        assert status == 200
+        assert json.loads(hist_body.decode("utf-8"))["total_runs"] == 1
+
+        status, _, diff_body = _raw_request(port, "GET", "/api/runs/diff", headers={"Cookie": cookie_pair})
+        assert status == 200
+        assert "available" in json.loads(diff_body.decode("utf-8"))
     finally:
         server.shutdown()
         thread.join(timeout=2.0)

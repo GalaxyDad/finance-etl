@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import threading
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -21,8 +22,13 @@ from src.etl import (
     SimpliiParser,
     WSActivitiesParser,
     WSCreditParser,
+    compute_account_coverage,
+    load_allowed_categories,
+    make_merchant_cache_key,
+    normalize_merchant_name,
+    sync_cache_from_register,
 )
-from src.ui.security import SafePathPolicy
+from src.ui.security import MAX_UPLOAD_BYTES, SafePathPolicy
 
 logger = logging.getLogger(__name__)
 _RAW_INTAKE_LOCK = threading.Lock()
@@ -399,7 +405,7 @@ def save_intake_csv(
         existed,
         backup_filename,
     )
-    return {
+    response = {
         "ok": True,
         "category": classified["category"],
         "target_filename": original_target,
@@ -412,6 +418,154 @@ def save_intake_csv(
         "overwritten": existed,
         "backup_filename": backup_filename,
     }
+    if original_target == "Jenn Mike Finance Tracker - Mike Transaction Register.csv":
+        drift = sync_cache_from_register(str(policy.reference_dir), apply=False)
+        response["register_drift_count"] = drift["drift_count"]
+        response["register_diffs"] = drift["diffs"][:20]
+    return response
+
+
+_MAX_ZIP_ENTRIES = 500
+_MAX_ZIP_UNCOMPRESSED_BYTES = MAX_UPLOAD_BYTES * 2  # 50 MB
+_AMAZON_ZIP_BASENAMES = {
+    "order history.csv": "Order History.csv",
+    "refund details.csv": "Refund Details.csv",
+}
+
+
+def extract_amazon_zip(content: bytes) -> list[tuple[str, bytes]]:
+    """Safely extract Order History.csv and Refund Details.csv from an Amazon.ca privacy .zip archive."""
+    if not content:
+        raise IntakeValidationError(
+            "ZIP archive is empty. Please upload a valid Amazon.ca privacy .zip archive or unzip and upload 'Order History.csv' and 'Refund Details.csv'."
+        )
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(content), mode="r")
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, ValueError) as exc:
+        raise IntakeValidationError(
+            "Invalid or corrupt ZIP archive. Please upload a valid Amazon.ca privacy .zip archive or unzip and upload 'Order History.csv' and 'Refund Details.csv'."
+        ) from exc
+
+    extracted: dict[str, bytes] = {}
+    total_uncompressed = 0
+    with zf:
+        infos = zf.infolist()
+        if len(infos) > _MAX_ZIP_ENTRIES:
+            raise IntakeValidationError(
+                f"ZIP archive contains too many entries ({len(infos)} > {_MAX_ZIP_ENTRIES}). Please unzip and upload the CSV files directly."
+            )
+        for info in infos:
+            member_name = info.filename
+            # Security checks: reject path traversal, absolute paths, encrypted entries, and symlinks
+            if member_name.startswith("/") or member_name.startswith("\\") or ".." in Path(member_name).parts:
+                raise IntakeValidationError(
+                    "ZIP archive contains unsafe path segments. Please unzip and inspect the archive before uploading."
+                )
+            if info.flag_bits & 0x1:
+                raise IntakeValidationError(
+                    "Encrypted ZIP archives are not supported. Please unzip and upload the CSV files directly."
+                )
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode == 0o120000:
+                raise IntakeValidationError(
+                    "ZIP archive contains symbolic links and was rejected for security. Please unzip and upload the CSV files directly."
+                )
+            if info.is_dir():
+                continue
+            if "__MACOSX" in Path(member_name).parts:
+                continue
+            total_uncompressed += max(0, info.file_size)
+            if total_uncompressed > _MAX_ZIP_UNCOMPRESSED_BYTES:
+                raise IntakeValidationError(
+                    "ZIP archive uncompressed size exceeds 50 MB limit. Please unzip and upload 'Order History.csv' and 'Refund Details.csv' directly."
+                )
+            base_lower = os.path.basename(member_name).lower()
+            canonical = _AMAZON_ZIP_BASENAMES.get(base_lower)
+            if canonical is None:
+                continue
+            if canonical in extracted:
+                continue
+            with zf.open(info, "r") as handle:
+                data = handle.read(MAX_UPLOAD_BYTES + 1)
+            if len(data) > MAX_UPLOAD_BYTES:
+                raise IntakeValidationError(
+                    f"Extracted file '{canonical}' exceeds the 25 MB limit."
+                )
+            extracted[canonical] = data
+
+    if not extracted:
+        raise IntakeValidationError(
+            "No Amazon 'Order History.csv' or 'Refund Details.csv' found in ZIP archive. "
+            "Please unzip your Amazon export and upload the CSV files from Retail.OrderHistory.1."
+        )
+    return [(name, extracted[name]) for name in ("Order History.csv", "Refund Details.csv") if name in extracted]
+
+
+def save_intake_upload(
+    policy: SafePathPolicy,
+    filename: str,
+    content: bytes,
+    allow_overwrite: bool = False,
+) -> dict:
+    """Route either a single CSV upload or an Amazon.ca privacy .zip archive."""
+    base_name = os.path.basename(filename or "").strip()
+    if base_name.lower().endswith(".zip"):
+        if ".." in (filename or "") or "/" in (filename or "") or "\\" in (filename or "") or "\x00" in (filename or ""):
+            raise IntakeValidationError("Invalid filename: path separators or traversal segments are forbidden.")
+        if base_name.startswith("."):
+            raise IntakeValidationError("Dotfiles and empty filenames are not allowed.")
+
+        extracted_files = extract_amazon_zip(content)
+        # Validate every extracted CSV before writing or checking conflicts
+        for inner_name, inner_bytes in extracted_files:
+            classified = classify_csv_bytes(inner_name, inner_bytes)
+            if classified["target_filename"] not in AMAZON_REFERENCE_CSVS:
+                raise IntakeValidationError(
+                    f"Extracted file '{inner_name}' does not match an Amazon reference CSV schema."
+                )
+
+        if not allow_overwrite:
+            existing_conflicts = []
+            max_mtime = 0.0
+            total_existing_size = 0
+            for inner_name, _ in extracted_files:
+                target_path = policy.resolve_reference_csv(inner_name)
+                if target_path.exists():
+                    st = target_path.stat()
+                    existing_conflicts.append(inner_name)
+                    total_existing_size += st.st_size
+                    max_mtime = max(max_mtime, st.st_mtime)
+            if existing_conflicts:
+                raise FileOverwriteConflictError(
+                    {
+                        "error": f"Archive would replace existing file(s): {', '.join(existing_conflicts)}",
+                        "category": "reference",
+                        "target_filename": ", ".join(existing_conflicts),
+                        "existing_files": existing_conflicts,
+                        "detected_source": "Amazon Privacy Archive (.zip)",
+                        "existing_size_bytes": total_existing_size,
+                        "existing_modified_at": _iso_mtime(max_mtime),
+                    }
+                )
+
+        saved_items = []
+        for inner_name, inner_bytes in extracted_files:
+            saved_items.append(
+                save_intake_csv(policy, filename=inner_name, content=inner_bytes, allow_overwrite=allow_overwrite)
+            )
+        return {
+            "ok": True,
+            "is_zip": True,
+            "category": "reference",
+            "detected_source": "Amazon Privacy Archive (.zip)",
+            "target_filename": ", ".join(item["target_filename"] for item in saved_items),
+            "size_bytes": sum(item["size_bytes"] for item in saved_items),
+            "extracted_files": saved_items,
+            "overwritten": any(item["overwritten"] for item in saved_items),
+            "renamed": False,
+        }
+
+    return save_intake_csv(policy, filename=filename, content=content, allow_overwrite=allow_overwrite)
 
 
 def _date_coverage_note(df: pl.DataFrame, column_name: str) -> str:
@@ -511,6 +665,7 @@ def _read_last_manifest(policy: SafePathPolicy) -> dict | None:
 def get_data_inventory(policy: SafePathPolicy) -> dict:
     """Return live Polars-inspected inventory of raw, archived, reference, and processed datasets."""
     raw_files: list[dict] = []
+    parsed_frames: list[pl.DataFrame] = []
     if policy.raw_dir.is_dir():
         for entry in sorted(policy.raw_dir.iterdir(), key=lambda p: p.name.lower()):
             if entry.name.startswith(".") or not entry.is_file() or entry.is_symlink():
@@ -532,6 +687,8 @@ def get_data_inventory(policy: SafePathPolicy) -> dict:
                     if parser is not None:
                         parsed_df = parser.parse(str(entry))
                         row_count = len(parsed_df)
+                        if row_count > 0:
+                            parsed_frames.append(parsed_df.select(["Date", "Account"]))
             except Exception:
                 recognized = False
                 detected_source = "Unrecognized CSV (Skipped)"
@@ -558,6 +715,16 @@ def get_data_inventory(policy: SafePathPolicy) -> dict:
         )
 
     reference_files = [_inspect_reference_file(policy, name) for name in ORDERED_REFERENCE_CSVS]
+
+    # Compute account coverage health across all 5 expected bank accounts
+    combined_dates_df = pl.concat(parsed_frames) if parsed_frames else pl.DataFrame(
+        schema={"Date": pl.Date, "Account": pl.Utf8}
+    )
+    max_reg_date = None
+    reg_ref = next((r for r in reference_files if r["filename"] == "Jenn Mike Finance Tracker - Mike Transaction Register.csv"), None)
+    if reg_ref and reg_ref.get("coverage_note") and " to " in reg_ref["coverage_note"]:
+        max_reg_date = reg_ref["coverage_note"].split(" to ", 1)[1].strip()
+    account_coverage = compute_account_coverage(combined_dates_df, max_reg_date=max_reg_date)
 
     latest_path = policy.resolve_processed_readonly("consolidated_ledger_latest.csv")
     if latest_path.is_file():
@@ -591,10 +758,321 @@ def get_data_inventory(policy: SafePathPolicy) -> dict:
         "archived_batches_count": archived_batches_count,
         "reference_files": reference_files,
         "latest_output": latest_output,
+        "account_coverage": account_coverage,
     }
 
 
-def recopy_latest_to_clipboard(policy: SafePathPolicy) -> dict:
+def archive_raw_files(policy: SafePathPolicy, filenames: list[str]) -> dict:
+    """Safely move one or more staged raw CSVs into data/raw/archive/manual_<timestamp>/."""
+    if not isinstance(filenames, list) or not filenames:
+        raise IntakeValidationError("Provide a non-empty list of filenames to archive.")
+    if any(not isinstance(name, str) or not name.strip() for name in filenames):
+        raise IntakeValidationError("All filenames must be non-empty strings.")
+
+    batch_name = f"manual_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    archived: list[str] = []
+    missing: list[str] = []
+    with _RAW_INTAKE_LOCK:
+        for raw_name in filenames:
+            clean = os.path.basename(raw_name.strip())
+            if clean != raw_name.strip():
+                raise IntakeValidationError(f"Invalid filename: {raw_name!r}")
+            try:
+                policy.archive_raw_csv(clean, batch_name)
+                archived.append(clean)
+            except FileNotFoundError:
+                missing.append(clean)
+
+    logger.info("Archived %d raw CSV file(s) to data/raw/archive/%s.", len(archived), batch_name)
+    return {
+        "ok": True,
+        "batch_name": batch_name,
+        "archived": archived,
+        "missing": missing,
+    }
+
+
+def get_latest_ledger(policy: SafePathPolicy) -> dict:
+    """Read consolidated_ledger_latest.csv for the Pre-Paste Review Workbench."""
+    latest_path = policy.resolve_processed_readonly("consolidated_ledger_latest.csv")
+    allowed_categories = sorted(load_allowed_categories(str(policy.reference_dir)))
+    if not latest_path.is_file():
+        return {
+            "present": False,
+            "filename": "consolidated_ledger_latest.csv",
+            "modified_at": None,
+            "rows": [],
+            "allowed_categories": allowed_categories,
+            "summary": {
+                "total": 0,
+                "flagged": 0,
+                "uncategorized": 0,
+                "soft_filtered": 0,
+                "unexpanded_amazon": 0,
+            },
+        }
+
+    df = pl.read_csv(latest_path, infer_schema_length=0, null_values=[])
+    df = df.rename({col: col.strip().lstrip("\ufeff") for col in df.columns})
+    if list(df.columns) != EXPECTED_LEDGER_COLUMNS:
+        raise IntakeValidationError(
+            "Output CSV does not match the strict 13-column consolidated ledger schema."
+        )
+
+    rows: list[dict] = []
+    flagged = 0
+    uncategorized = 0
+    soft_filtered = 0
+    unexpanded_amazon = 0
+    for idx, r in enumerate(df.iter_rows(named=True)):
+        row_dict = {col: ("" if r[col] is None else str(r[col])) for col in EXPECTED_LEDGER_COLUMNS}
+        row_dict["_row_idx"] = idx
+        details_lower = row_dict["Transaction Details"].lower()
+        is_flagged = bool(row_dict["LLM Categorization Flag"].strip())
+        is_uncat = row_dict["Category"].strip().upper() == "UNCATEGORIZED"
+        is_filtered = row_dict["Suggested Filter"].strip() == "Yes"
+        is_unexpanded_amzn = (
+            ("amzn" in details_lower or "amazon" in details_lower)
+            and "prime member" not in details_lower
+            and "kindle" not in details_lower
+        )
+        if is_flagged:
+            flagged += 1
+        if is_uncat:
+            uncategorized += 1
+        if is_filtered:
+            soft_filtered += 1
+        if is_unexpanded_amzn:
+            unexpanded_amazon += 1
+        row_dict["_flags"] = {
+            "flagged": is_flagged,
+            "uncategorized": is_uncat,
+            "soft_filtered": is_filtered,
+            "unexpanded_amazon": is_unexpanded_amzn,
+        }
+        rows.append(row_dict)
+
+    st = latest_path.stat()
+    return {
+        "present": True,
+        "filename": "consolidated_ledger_latest.csv",
+        "modified_at": _iso_mtime(st.st_mtime),
+        "rows": rows,
+        "allowed_categories": allowed_categories,
+        "summary": {
+            "total": len(rows),
+            "flagged": flagged,
+            "uncategorized": uncategorized,
+            "soft_filtered": soft_filtered,
+            "unexpanded_amazon": unexpanded_amazon,
+        },
+    }
+
+
+def update_latest_ledger(policy: SafePathPolicy, updates: list[dict], pin_to_cache: bool = False) -> dict:
+    """Apply validated inline Category/Filter edits to consolidated_ledger_latest.csv atomically."""
+    if not isinstance(updates, list) or not updates:
+        raise ValueError("Updates payload must be a non-empty list.")
+
+    latest_path = policy.resolve_processed_readonly("consolidated_ledger_latest.csv")
+    if not latest_path.is_file():
+        raise FileNotFoundError("consolidated_ledger_latest.csv does not exist yet.")
+
+    df = pl.read_csv(latest_path, infer_schema_length=0, null_values=[])
+    df = df.rename({col: col.strip().lstrip("\ufeff") for col in df.columns})
+    if list(df.columns) != EXPECTED_LEDGER_COLUMNS:
+        raise IntakeValidationError(
+            "Output CSV does not match the strict 13-column consolidated ledger schema."
+        )
+
+    allowed_categories = load_allowed_categories(str(policy.reference_dir))
+    valid_cats = (set(allowed_categories) | {"UNCATEGORIZED"}) if allowed_categories else None
+
+    rows = [dict(r) for r in df.iter_rows(named=True)]
+    updated_count = 0
+    pinned_entries: dict[str, dict] = {}
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    for upd in updates:
+        if not isinstance(upd, dict) or "row_idx" not in upd:
+            raise ValueError("Each update must be an object containing 'row_idx'.")
+        row_idx = upd["row_idx"]
+        if isinstance(row_idx, bool) or not isinstance(row_idx, int) or not (0 <= row_idx < len(rows)):
+            raise ValueError(f"row_idx {row_idx!r} is out of bounds.")
+
+        target = rows[row_idx]
+        if "Category" in upd and upd["Category"] is not None:
+            new_cat = str(upd["Category"]).strip()
+            if valid_cats is not None and new_cat not in valid_cats:
+                raise ValueError(f"Category '{new_cat}' is not in Categories.csv.")
+            target["Category"] = new_cat
+
+        if "Suggested Filter" in upd and upd["Suggested Filter"] is not None:
+            new_filter = str(upd["Suggested Filter"]).strip()
+            if new_filter not in {"Yes", "No"}:
+                raise ValueError("Suggested Filter must be 'Yes' or 'No'.")
+            target["Suggested Filter"] = new_filter
+
+        if "Filter Reason" in upd and upd["Filter Reason"] is not None:
+            target["Filter Reason"] = str(upd["Filter Reason"]).strip()
+        if target.get("Suggested Filter") == "No":
+            target["Filter Reason"] = ""
+
+        updated_count += 1
+        if pin_to_cache and target.get("Category", "").upper() != "UNCATEGORIZED":
+            norm_m = normalize_merchant_name(str(target.get("Transaction Details") or ""))
+            if norm_m:
+                try:
+                    amt_val = float(str(target.get("Amount") or "0").replace("$", "").replace(",", ""))
+                except ValueError:
+                    amt_val = 0.0
+                # Output ledger sign convention: positive is expense, negative is credit/income
+                direction = "expense" if amt_val > 0 else "credit"
+                cache_key = make_merchant_cache_key(norm_m, direction)
+                pinned_entries[cache_key] = {
+                    "category": target["Category"],
+                    "categorization_explanation": "Pinned during review workbench",
+                    "flag": "",
+                    "suggested_filter": target["Suggested Filter"],
+                    "filter_reason": target.get("Filter Reason", ""),
+                    "locked": True,
+                    "source": "manual",
+                    "updated_at": now_iso,
+                }
+
+    updated_df = pl.DataFrame(rows, schema={col: pl.Utf8 for col in EXPECTED_LEDGER_COLUMNS}).select(
+        EXPECTED_LEDGER_COLUMNS
+    )
+    csv_bytes = updated_df.write_csv(include_header=True).encode("utf-8")
+    policy.atomic_write_latest_ledger(csv_bytes)
+
+    pinned_count = 0
+    if pinned_entries:
+        cache_path = policy.reference_dir / "merchant_cache.json"
+        raw_cache: dict = {}
+        if cache_path.is_file():
+            try:
+                loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    raw_cache = loaded
+            except (OSError, json.JSONDecodeError):
+                raw_cache = {}
+        raw_cache.update(pinned_entries)
+        policy.atomic_write_text(cache_path, json.dumps(raw_cache, indent=4))
+        pinned_count = len(pinned_entries)
+
+    logger.info(
+        "Updated %d row(s) in consolidated_ledger_latest.csv (pinned %d cache entry(ies)).",
+        updated_count,
+        pinned_count,
+    )
+    return {"ok": True, "updated_count": updated_count, "pinned_count": pinned_count}
+
+
+def get_run_history(policy: SafePathPolicy, limit: int = 20) -> dict:
+    """Return recent run_manifest.jsonl entries newest-first."""
+    manifest_path = policy.resolve_processed_readonly("run_manifest.jsonl")
+    if not manifest_path.is_file():
+        return {"runs": [], "total_runs": 0}
+    runs: list[dict] = []
+    try:
+        for line in manifest_path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict):
+                    runs.append(parsed)
+            except json.JSONDecodeError:
+                continue
+    except OSError as exc:
+        logger.warning("Failed to read run_manifest.jsonl: %s", exc)
+        return {"runs": [], "total_runs": 0}
+
+    runs.reverse()
+    return {"runs": runs[: max(1, min(int(limit), 100))], "total_runs": len(runs)}
+
+
+def diff_latest_ledgers(policy: SafePathPolicy) -> dict:
+    """Diff the two newest consolidated_ledger_20*.csv files using Polars."""
+    if not policy.processed_dir.is_dir():
+        return {"available": False, "message": "No processed directory found."}
+
+    ledger_files = sorted(
+        (
+            p for p in policy.processed_dir.iterdir()
+            if p.is_file() and not p.is_symlink() and p.name.startswith("consolidated_ledger_20") and p.name.endswith(".csv")
+        ),
+        key=lambda p: (p.stat().st_mtime, p.name),
+    )
+    if len(ledger_files) < 2:
+        return {
+            "available": False,
+            "message": "Need at least two timestamped ledger runs to compute a diff.",
+            "current_file": ledger_files[-1].name if ledger_files else None,
+            "previous_file": None,
+        }
+
+    prev_path, curr_path = ledger_files[-2], ledger_files[-1]
+
+    def _load_keyed(path: Path) -> pl.DataFrame:
+        df = pl.read_csv(path, infer_schema_length=0, null_values=[])
+        df = df.rename({col: col.strip().lstrip("\ufeff") for col in df.columns})
+        key_cols = ["Date", "Account", "Amount", "Transaction Details"]
+        return df.with_columns(
+            pl.col("Date").cum_count().over(key_cols).alias("_occur_idx")
+        ).select(key_cols + ["_occur_idx", "Category", "Suggested Filter", "Filter Reason"])
+
+    try:
+        prev_df = _load_keyed(prev_path)
+        curr_df = _load_keyed(curr_path)
+    except Exception as exc:
+        logger.warning("Failed to diff ledgers %s and %s: %s", prev_path.name, curr_path.name, exc)
+        return {"available": False, "message": f"Failed to read ledgers for diff: {exc}"}
+
+    join_cols = ["Date", "Account", "Amount", "Transaction Details", "_occur_idx"]
+    added_df = curr_df.join(prev_df, on=join_cols, how="anti")
+    removed_df = prev_df.join(curr_df, on=join_cols, how="anti")
+    common_df = curr_df.join(prev_df, on=join_cols, how="inner", suffix="_prev")
+
+    category_changes: list[dict] = []
+    filter_changes: list[dict] = []
+    for row in common_df.iter_rows(named=True):
+        if row["Category"] != row["Category_prev"]:
+            category_changes.append({
+                "date": row["Date"],
+                "account": row["Account"],
+                "amount": row["Amount"],
+                "merchant": row["Transaction Details"],
+                "previous": row["Category_prev"],
+                "current": row["Category"],
+            })
+        if row["Suggested Filter"] != row["Suggested Filter_prev"]:
+            filter_changes.append({
+                "date": row["Date"],
+                "account": row["Account"],
+                "amount": row["Amount"],
+                "merchant": row["Transaction Details"],
+                "previous": row["Suggested Filter_prev"],
+                "current": row["Suggested Filter"],
+                "reason": row["Filter Reason"],
+            })
+
+    return {
+        "available": True,
+        "current_file": curr_path.name,
+        "previous_file": prev_path.name,
+        "added_count": len(added_df),
+        "removed_count": len(removed_df),
+        "category_changes_count": len(category_changes),
+        "filter_changes_count": len(filter_changes),
+        "category_changes": category_changes[:100],
+        "filter_changes": filter_changes[:100],
+    }
+
+
+def recopy_latest_to_clipboard(policy: SafePathPolicy, exclude_filtered: bool = False) -> dict:
     """Read consolidated_ledger_latest.csv via Polars, validate 13-col schema, and pipe TSV to pbcopy."""
     latest_path = policy.resolve_processed_readonly("consolidated_ledger_latest.csv")
     if not latest_path.is_file():
@@ -607,14 +1085,22 @@ def recopy_latest_to_clipboard(policy: SafePathPolicy) -> dict:
             "Output CSV does not match the strict 13-column consolidated ledger schema."
         )
 
+    if exclude_filtered:
+        df = df.filter(pl.col("Suggested Filter").fill_null("No").str.strip_chars() != "Yes")
+
     tsv_bytes = df.write_csv(include_header=True, separator="\t").encode("utf-8")
     subprocess.run(["pbcopy"], input=tsv_bytes, check=True, timeout=5)
     st = latest_path.stat()
-    logger.info("Copied %d rows (with header row) from consolidated_ledger_latest.csv to macOS clipboard.", len(df))
+    logger.info(
+        "Copied %d rows (with header row, exclude_filtered=%s) from consolidated_ledger_latest.csv to macOS clipboard.",
+        len(df),
+        exclude_filtered,
+    )
     return {
         "ok": True,
         "copied_rows": len(df),
         "include_header": True,
+        "exclude_filtered": exclude_filtered,
         "filename": "consolidated_ledger_latest.csv",
         "modified_at": _iso_mtime(st.st_mtime),
     }

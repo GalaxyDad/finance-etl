@@ -67,6 +67,11 @@
       refreshInventory();
     } else if (targetName === "rules-hints") {
       loadRules();
+      loadCacheEntries();
+    } else if (targetName === "review-diff") {
+      loadReviewWorkbench();
+      loadRunDiff();
+      loadRunHistory();
     }
   }
 
@@ -150,6 +155,7 @@
       no_clipboard: getBool("opt-no-clipboard"),
       archive_raw: getBool("opt-archive-raw"),
       abort_on_validation_failure: getBool("opt-abort-validation"),
+      sync_cache_from_register: getBool("opt-sync-cache"),
       keep_last: Number.parseInt(getVal("opt-keep-last") || "3", 10) || 3,
     };
   }
@@ -166,6 +172,7 @@
     if (opts.no_clipboard) parts.push("--no-clipboard");
     if (opts.archive_raw) parts.push("--archive-raw");
     if (opts.abort_on_validation_failure) parts.push("--abort-on-validation-failure");
+    if (opts.sync_cache_from_register) parts.push("--sync-cache-from-register");
     if (opts.keep_last !== 3) parts.push("--keep-last", String(opts.keep_last));
 
     if (cliPreview) cliPreview.textContent = parts.join(" ");
@@ -196,6 +203,7 @@
     setCheck("opt-no-clipboard", false);
     setCheck("opt-archive-raw", false);
     setCheck("opt-abort-validation", false);
+    setCheck("opt-sync-cache", false);
     setVal("opt-lookback-days", "0");
     setVal("opt-keep-last", "3");
     setVal("opt-date-from", "");
@@ -317,6 +325,7 @@
     if (wasJobRunning && !running) {
       refreshInventory();
       loadRules();
+      loadCacheEntries();
     }
     wasJobRunning = running;
   }
@@ -577,7 +586,15 @@
     const destPrefix = data.category === "raw" ? "data/raw/" : "data/reference/";
     let actionLabel = "Saved";
     let detailText = `Routed to ${destPrefix}${data.target_filename} (${formatBytes(data.size_bytes)})`;
-    if (data.renamed) {
+    if (data.is_zip && Array.isArray(data.extracted_files)) {
+      actionLabel = data.overwritten ? "Extracted & Replaced" : "Extracted & Saved";
+      detailText = data.extracted_files
+        .map((item) => {
+          const base = `${item.target_filename} (${formatBytes(item.size_bytes)})`;
+          return item.backup_filename ? `${base} [backed up]` : base;
+        })
+        .join(" · ");
+    } else if (data.renamed) {
       actionLabel = "Timestamped & Saved";
       detailText = `Filename already existed; saved as ${destPrefix}${data.target_filename} (${formatBytes(data.size_bytes)})`;
     } else if (data.overwritten) {
@@ -585,6 +602,10 @@
       if (data.backup_filename) {
         detailText += ` · Previous version backed up to data/reference/archive/${data.backup_filename}`;
       }
+    }
+    if (Number.isFinite(data.register_drift_count) && data.register_drift_count > 0) {
+      detailText += ` · Detected ${data.register_drift_count} register-vs-cache difference(s) (click "Sync from Register" in Rules & Hints).`;
+      showToast(`Register uploaded: ${data.register_drift_count} cache drift item(s) detected.`);
     }
     appendUploadResult(
       file.name,
@@ -647,8 +668,71 @@
   const archivedPill = document.getElementById("archived-batches-pill");
   const latestSummary = document.getElementById("latest-output-summary");
   const btnRefreshInventory = document.getElementById("btn-refresh-inventory");
+  const btnArchiveUnrecognized = document.getElementById("btn-archive-unrecognized");
+  const coverageStrip = document.getElementById("coverage-strip");
+  let lastRawFiles = [];
+
+  function renderCoverageStrip(coverage) {
+    if (!coverageStrip) return;
+    coverageStrip.textContent = "";
+    const accounts = coverage?.accounts || [];
+    if (accounts.length === 0) {
+      const span = document.createElement("span");
+      span.className = "muted";
+      span.textContent = "No account coverage data yet.";
+      coverageStrip.appendChild(span);
+      return;
+    }
+    accounts.forEach((acc) => {
+      const pill = document.createElement("span");
+      const cls = acc.status === "ok" ? "badge-ok" : acc.status === "stale" ? "badge-warn" : "badge-err";
+      pill.className = `badge ${cls}`;
+      pill.title = acc.note || "";
+      const label = acc.status === "missing"
+        ? `${acc.account}: missing`
+        : acc.status === "stale"
+          ? `${acc.account}: stale (${acc.lag_days}d)`
+          : `${acc.account}: ${acc.count} rows (${acc.max_date || "—"})`;
+      pill.textContent = label;
+      coverageStrip.appendChild(pill);
+    });
+  }
+
+  async function archiveRawFilenames(filenames) {
+    if (!filenames || filenames.length === 0) return;
+    try {
+      const resp = await apiFetch("/api/files/raw/archive", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filenames }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        showToast(data.error || "Failed to archive raw file(s).", true);
+        return;
+      }
+      showToast(`Archived ${data.archived.length} file(s) to data/raw/archive/${data.batch_name}/.`);
+      await refreshInventory();
+    } catch (err) {
+      showToast(`Archive failed: ${err.message}`, true);
+    }
+  }
+
+  if (btnArchiveUnrecognized) {
+    btnArchiveUnrecognized.addEventListener("click", () => {
+      const unrecognized = lastRawFiles.filter((f) => !f.recognized).map((f) => f.filename);
+      if (unrecognized.length === 0) {
+        showToast("No unrecognized CSV files to archive.");
+        return;
+      }
+      archiveRawFilenames(unrecognized);
+    });
+  }
 
   function renderInventory(inv) {
+    lastRawFiles = inv.raw_files || [];
+    renderCoverageStrip(inv.account_coverage);
+
     if (archivedPill) {
       const count = inv.archived_batches_count || 0;
       archivedPill.textContent = `${count} archived ${count === 1 ? "batch" : "batches"}`;
@@ -675,7 +759,7 @@
       if (rawFiles.length === 0) {
         const tr = document.createElement("tr");
         const td = document.createElement("td");
-        td.colSpan = 5;
+        td.colSpan = 6;
         td.className = "muted";
         td.textContent = "No CSV files currently staged in data/raw/.";
         tr.appendChild(td);
@@ -702,7 +786,15 @@
           const tdMod = document.createElement("td");
           tdMod.textContent = formatTimestamp(f.modified_at);
 
-          tr.append(tdName, tdSrc, tdRows, tdSize, tdMod);
+          const tdAct = document.createElement("td");
+          const archBtn = document.createElement("button");
+          archBtn.type = "button";
+          archBtn.className = "btn btn-secondary btn-sm";
+          archBtn.textContent = "Archive";
+          archBtn.addEventListener("click", () => archiveRawFilenames([f.filename]));
+          tdAct.appendChild(archBtn);
+
+          tr.append(tdName, tdSrc, tdRows, tdSize, tdMod, tdAct);
           rawFilesTbody.appendChild(tr);
         });
       }
@@ -752,6 +844,503 @@
     btnRefreshInventory.addEventListener("click", refreshInventory);
   }
 
+  // --- Merchant Cache Inspector ---
+  const cacheSearchInput = document.getElementById("cache-search-input");
+  const cacheLockedOnly = document.getElementById("cache-locked-only");
+  const cacheLockedPill = document.getElementById("cache-locked-pill");
+  const cacheInspectorTbody = document.getElementById("cache-inspector-tbody");
+  const btnRefreshCache = document.getElementById("btn-refresh-cache");
+  const btnSyncCacheRegister = document.getElementById("btn-sync-cache-register");
+
+  function renderCacheEntries(data) {
+    if (cacheLockedPill) {
+      cacheLockedPill.textContent = `${data.locked_count || 0} locked / ${data.total_count || 0} total`;
+    }
+    if (cachedMerchantsPill) {
+      cachedMerchantsPill.textContent = `Merchant cache: ${data.total_count || 0} entries`;
+    }
+    if (!cacheInspectorTbody) return;
+    cacheInspectorTbody.textContent = "";
+    const entries = data.entries || [];
+    const allowedCats = data.allowed_categories || [];
+
+    if (entries.length === 0) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 6;
+      td.className = "muted";
+      td.textContent = "No matching cache entries.";
+      tr.appendChild(td);
+      cacheInspectorTbody.appendChild(tr);
+      return;
+    }
+
+    entries.slice(0, 200).forEach((entry) => {
+      const tr = document.createElement("tr");
+
+      const tdMerch = document.createElement("td");
+      tdMerch.textContent = entry.merchant;
+
+      const tdDir = document.createElement("td");
+      const dirBadge = document.createElement("span");
+      dirBadge.className = "badge badge-neutral";
+      dirBadge.textContent = entry.direction;
+      tdDir.appendChild(dirBadge);
+
+      const tdCat = document.createElement("td");
+      const catSelect = document.createElement("select");
+      catSelect.className = "cell-select";
+      const opts = allowedCats.includes(entry.category) ? allowedCats : [entry.category, ...allowedCats];
+      opts.forEach((cat) => {
+        const opt = document.createElement("option");
+        opt.value = cat;
+        opt.textContent = cat;
+        if (cat === entry.category) opt.selected = true;
+        catSelect.appendChild(opt);
+      });
+      tdCat.appendChild(catSelect);
+
+      const tdFilter = document.createElement("td");
+      const filterSelect = document.createElement("select");
+      filterSelect.className = "cell-select";
+      ["No", "Yes"].forEach((val) => {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = val;
+        if (val === entry.suggested_filter) opt.selected = true;
+        filterSelect.appendChild(opt);
+      });
+      tdFilter.appendChild(filterSelect);
+
+      const tdSrc = document.createElement("td");
+      const srcBadge = document.createElement("span");
+      srcBadge.className = `badge ${entry.locked ? "badge-info" : "badge-neutral"}`;
+      srcBadge.textContent = entry.locked ? `${entry.source} · locked` : entry.source;
+      tdSrc.appendChild(srcBadge);
+
+      const tdAct = document.createElement("td");
+      const actions = document.createElement("div");
+      actions.className = "inline-actions";
+
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.className = "btn btn-secondary btn-sm";
+      saveBtn.textContent = "Lock & Save";
+      saveBtn.addEventListener("click", async () => {
+        try {
+          const resp = await apiFetch("/api/cache/entry", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              key: entry.key,
+              category: catSelect.value,
+              suggested_filter: filterSelect.value,
+              filter_reason: filterSelect.value === "Yes" ? (entry.filter_reason || "Manual override") : "",
+              locked: true,
+            }),
+          });
+          const res = await resp.json();
+          if (!resp.ok) {
+            showToast(res.error || "Failed to update cache entry.", true);
+            return;
+          }
+          showToast(`Locked cache override for ${entry.merchant}.`);
+          loadCacheEntries();
+        } catch (err) {
+          showToast(`Cache update failed: ${err.message}`, true);
+        }
+      });
+
+      const evictBtn = document.createElement("button");
+      evictBtn.type = "button";
+      evictBtn.className = "btn btn-danger-outline btn-sm";
+      evictBtn.textContent = "Evict";
+      evictBtn.addEventListener("click", async () => {
+        try {
+          const resp = await apiFetch("/api/cache/evict", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ key: entry.key }),
+          });
+          const res = await resp.json();
+          if (!resp.ok) {
+            showToast(res.error || "Failed to evict cache entry.", true);
+            return;
+          }
+          showToast(`Evicted ${entry.merchant} from cache.`);
+          loadCacheEntries();
+        } catch (err) {
+          showToast(`Evict failed: ${err.message}`, true);
+        }
+      });
+
+      actions.append(saveBtn, evictBtn);
+      tdAct.appendChild(actions);
+
+      tr.append(tdMerch, tdDir, tdCat, tdFilter, tdSrc, tdAct);
+      cacheInspectorTbody.appendChild(tr);
+    });
+  }
+
+  async function loadCacheEntries() {
+    try {
+      const q = encodeURIComponent((cacheSearchInput?.value || "").trim());
+      const locked = cacheLockedOnly?.checked ? "1" : "0";
+      const resp = await apiFetch(`/api/cache?q=${q}&locked=${locked}`);
+      if (!resp.ok) return;
+      renderCacheEntries(await resp.json());
+    } catch (_err) {
+      // Non-fatal
+    }
+  }
+
+  if (cacheSearchInput) cacheSearchInput.addEventListener("input", loadCacheEntries);
+  if (cacheLockedOnly) cacheLockedOnly.addEventListener("change", loadCacheEntries);
+  if (btnRefreshCache) btnRefreshCache.addEventListener("click", loadCacheEntries);
+  if (btnSyncCacheRegister) {
+    btnSyncCacheRegister.addEventListener("click", async () => {
+      try {
+        const resp = await apiFetch("/api/cache/sync-register", { method: "POST" });
+        const data = await resp.json();
+        if (!resp.ok) {
+          showToast(data.error || "Register sync failed.", true);
+          return;
+        }
+        showToast(`Synced ${data.updated_count} cache entry(ies) from Mike Transaction Register.`);
+        loadCacheEntries();
+      } catch (err) {
+        showToast(`Register sync failed: ${err.message}`, true);
+      }
+    });
+  }
+
+  // --- Pre-Paste Review Workbench & Run Diff ---
+  const reviewSummaryStrip = document.getElementById("review-summary-strip");
+  const reviewTbody = document.getElementById("review-tbody");
+  const reviewSearchInput = document.getElementById("review-search-input");
+  const optPinEditsCache = document.getElementById("opt-pin-edits-cache");
+  const btnRefreshReview = document.getElementById("btn-refresh-review");
+  const btnSaveReview = document.getElementById("btn-save-review");
+  const btnCopyReviewedAll = document.getElementById("btn-copy-reviewed-all");
+  const btnCopyReviewedUnfiltered = document.getElementById("btn-copy-reviewed-unfiltered");
+  const btnRefreshDiff = document.getElementById("btn-refresh-diff");
+  const runDiffSummary = document.getElementById("run-diff-summary");
+  const runDiffTables = document.getElementById("run-diff-tables");
+  const diffCategoryTbody = document.getElementById("diff-category-tbody");
+  const diffFilterTbody = document.getElementById("diff-filter-tbody");
+  const runHistoryTbody = document.getElementById("run-history-tbody");
+
+  let reviewData = { rows: [], allowed_categories: [], summary: {} };
+  let activeReviewFilter = "needs-review";
+  let pendingReviewEdits = new Map();
+
+  function renderReviewSummary() {
+    if (!reviewSummaryStrip) return;
+    reviewSummaryStrip.textContent = "";
+    const s = reviewData.summary || {};
+    const items = [
+      [`Total: ${s.total || 0}`, "badge-neutral"],
+      [`Flagged: ${s.flagged || 0}`, (s.flagged || 0) > 0 ? "badge-warn" : "badge-ok"],
+      [`Uncategorized: ${s.uncategorized || 0}`, (s.uncategorized || 0) > 0 ? "badge-err" : "badge-ok"],
+      [`Soft-Filtered: ${s.soft_filtered || 0}`, "badge-info"],
+      [`Unexpanded Amazon: ${s.unexpanded_amazon || 0}`, (s.unexpanded_amazon || 0) > 0 ? "badge-warn" : "badge-ok"],
+    ];
+    if (pendingReviewEdits.size > 0) {
+      items.push([`${pendingReviewEdits.size} unsaved edit(s)`, "badge-warn"]);
+    }
+    items.forEach(([text, cls]) => {
+      const span = document.createElement("span");
+      span.className = `badge ${cls}`;
+      span.textContent = text;
+      reviewSummaryStrip.appendChild(span);
+    });
+  }
+
+  function renderReviewTable() {
+    renderReviewSummary();
+    if (!reviewTbody) return;
+    reviewTbody.textContent = "";
+    if (!reviewData.present) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 8;
+      td.className = "muted";
+      td.textContent = "No consolidated_ledger_latest.csv generated yet. Run the pipeline first.";
+      tr.appendChild(td);
+      reviewTbody.appendChild(tr);
+      return;
+    }
+
+    const q = (reviewSearchInput?.value || "").trim().toLowerCase();
+    const rows = (reviewData.rows || []).filter((r) => {
+      const f = r._flags || {};
+      if (activeReviewFilter === "needs-review" && !(f.flagged || f.uncategorized || f.unexpanded_amazon)) return false;
+      if (activeReviewFilter === "soft-filtered" && !f.soft_filtered) return false;
+      if (activeReviewFilter === "unexpanded-amazon" && !f.unexpanded_amazon) return false;
+      if (q) {
+        const hay = `${r.Date} ${r["Transaction Details"]} ${r.Category} ${r.Account} ${r["Filter Reason"]} ${r["LLM Categorization Flag"]}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (rows.length === 0) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 8;
+      td.className = "muted";
+      td.textContent = "No rows match this filter.";
+      tr.appendChild(td);
+      reviewTbody.appendChild(tr);
+      return;
+    }
+
+    const allowedCats = reviewData.allowed_categories || [];
+    rows.slice(0, 300).forEach((row) => {
+      const idx = row._row_idx;
+      const edit = pendingReviewEdits.get(idx) || {};
+      const tr = document.createElement("tr");
+      if (pendingReviewEdits.has(idx)) tr.classList.add("row-dirty");
+
+      const tdDate = document.createElement("td");
+      tdDate.textContent = row.Date;
+
+      const tdDesc = document.createElement("td");
+      tdDesc.textContent = row["Transaction Details"];
+
+      const tdAmt = document.createElement("td");
+      const amtNum = Number.parseFloat(row.Amount);
+      tdAmt.className = Number.isFinite(amtNum) && amtNum < 0 ? "amount-neg" : "amount-pos";
+      tdAmt.textContent = Number.isFinite(amtNum) ? `$${amtNum.toFixed(2)}` : row.Amount;
+
+      const tdAcc = document.createElement("td");
+      tdAcc.textContent = row.Account;
+
+      const curCat = edit.Category !== undefined ? edit.Category : row.Category;
+      const curFilter = edit["Suggested Filter"] !== undefined ? edit["Suggested Filter"] : row["Suggested Filter"];
+      const curReason = edit["Filter Reason"] !== undefined ? edit["Filter Reason"] : row["Filter Reason"];
+
+      const tdCat = document.createElement("td");
+      const catSel = document.createElement("select");
+      catSel.className = "cell-select";
+      const catOpts = Array.from(new Set([curCat, "UNCATEGORIZED", ...allowedCats].filter(Boolean)));
+      catOpts.forEach((c) => {
+        const opt = document.createElement("option");
+        opt.value = c;
+        opt.textContent = c;
+        if (c === curCat) opt.selected = true;
+        catSel.appendChild(opt);
+      });
+      catSel.addEventListener("change", () => {
+        const prev = pendingReviewEdits.get(idx) || { row_idx: idx };
+        pendingReviewEdits.set(idx, { ...prev, Category: catSel.value });
+        tr.classList.add("row-dirty");
+        renderReviewSummary();
+      });
+      tdCat.appendChild(catSel);
+
+      const tdFilt = document.createElement("td");
+      const filtSel = document.createElement("select");
+      filtSel.className = "cell-select";
+      ["No", "Yes"].forEach((v) => {
+        const opt = document.createElement("option");
+        opt.value = v;
+        opt.textContent = v;
+        if (v === curFilter) opt.selected = true;
+        filtSel.appendChild(opt);
+      });
+      filtSel.addEventListener("change", () => {
+        const prev = pendingReviewEdits.get(idx) || { row_idx: idx };
+        pendingReviewEdits.set(idx, { ...prev, "Suggested Filter": filtSel.value });
+        tr.classList.add("row-dirty");
+        renderReviewSummary();
+      });
+      tdFilt.appendChild(filtSel);
+
+      const tdReason = document.createElement("td");
+      const reasonInput = document.createElement("input");
+      reasonInput.type = "text";
+      reasonInput.className = "cell-input";
+      reasonInput.value = curReason;
+      reasonInput.addEventListener("input", () => {
+        const prev = pendingReviewEdits.get(idx) || { row_idx: idx };
+        pendingReviewEdits.set(idx, { ...prev, "Filter Reason": reasonInput.value });
+        tr.classList.add("row-dirty");
+        renderReviewSummary();
+      });
+      tdReason.appendChild(reasonInput);
+
+      const tdFlag = document.createElement("td");
+      tdFlag.textContent = row["LLM Categorization Flag"] || row.Note || "—";
+
+      tr.append(tdDate, tdDesc, tdAmt, tdAcc, tdCat, tdFilt, tdReason, tdFlag);
+      reviewTbody.appendChild(tr);
+    });
+  }
+
+  async function loadReviewWorkbench() {
+    try {
+      const resp = await apiFetch("/api/output/latest");
+      if (!resp.ok) return;
+      reviewData = await resp.json();
+      pendingReviewEdits.clear();
+      renderReviewTable();
+    } catch (_err) {
+      // Non-fatal
+    }
+  }
+
+  document.querySelectorAll("[data-review-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      activeReviewFilter = btn.dataset.reviewFilter;
+      document.querySelectorAll("[data-review-filter]").forEach((b) => {
+        b.classList.toggle("active", b === btn);
+      });
+      renderReviewTable();
+    });
+  });
+
+  if (reviewSearchInput) reviewSearchInput.addEventListener("input", renderReviewTable);
+  if (btnRefreshReview) btnRefreshReview.addEventListener("click", loadReviewWorkbench);
+
+  if (btnSaveReview) {
+    btnSaveReview.addEventListener("click", async () => {
+      if (pendingReviewEdits.size === 0) {
+        showToast("No unsaved review edits.");
+        return;
+      }
+      const updates = Array.from(pendingReviewEdits.values());
+      const pinToCache = Boolean(optPinEditsCache?.checked);
+      try {
+        const resp = await apiFetch("/api/output/latest", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ updates, pin_to_cache: pinToCache }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          showToast(data.error || "Failed to save review edits.", true);
+          return;
+        }
+        showToast(`Saved ${data.updated_count} row edit(s)${data.pinned_count ? ` (pinned ${data.pinned_count} to cache)` : ""}.`);
+        await loadReviewWorkbench();
+        loadCacheEntries();
+      } catch (err) {
+        showToast(`Save failed: ${err.message}`, true);
+      }
+    });
+  }
+
+  async function copyClipboardFiltered(excludeFiltered) {
+    try {
+      const resp = await apiFetch("/api/actions/clipboard", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ exclude_filtered: excludeFiltered }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        showToast(data.error || "Clipboard copy failed.", true);
+        return;
+      }
+      const suffix = excludeFiltered ? " (unfiltered only)" : "";
+      showToast(`Copied ${data.copied_rows} rows${suffix} from ${data.filename}.`);
+    } catch (err) {
+      showToast(`Clipboard copy failed: ${err.message}`, true);
+    }
+  }
+
+  if (btnCopyReviewedAll) btnCopyReviewedAll.addEventListener("click", () => copyClipboardFiltered(false));
+  if (btnCopyReviewedUnfiltered) btnCopyReviewedUnfiltered.addEventListener("click", () => copyClipboardFiltered(true));
+
+  async function loadRunDiff() {
+    try {
+      const resp = await apiFetch("/api/runs/diff");
+      if (!resp.ok) return;
+      const diff = await resp.json();
+      if (!runDiffSummary || !runDiffTables) return;
+      if (!diff.available) {
+        runDiffSummary.textContent = diff.message || "Diff unavailable.";
+        runDiffTables.classList.add("hidden");
+        return;
+      }
+      runDiffSummary.textContent =
+        `${diff.previous_file} -> ${diff.current_file}: +${diff.added_count} added, -${diff.removed_count} removed, ` +
+        `${diff.category_changes_count} category change(s), ${diff.filter_changes_count} filter change(s).`;
+
+      if (diffCategoryTbody) {
+        diffCategoryTbody.textContent = "";
+        (diff.category_changes || []).forEach((ch) => {
+          const tr = document.createElement("tr");
+          [ch.date, ch.merchant, ch.amount, ch.previous, ch.current].forEach((val) => {
+            const td = document.createElement("td");
+            td.textContent = val;
+            tr.appendChild(td);
+          });
+          diffCategoryTbody.appendChild(tr);
+        });
+      }
+      if (diffFilterTbody) {
+        diffFilterTbody.textContent = "";
+        (diff.filter_changes || []).forEach((ch) => {
+          const tr = document.createElement("tr");
+          [ch.date, ch.merchant, ch.amount, ch.previous, ch.current, ch.reason || ""].forEach((val) => {
+            const td = document.createElement("td");
+            td.textContent = val;
+            tr.appendChild(td);
+          });
+          diffFilterTbody.appendChild(tr);
+        });
+      }
+      runDiffTables.classList.toggle("hidden", (diff.category_changes_count + diff.filter_changes_count) === 0);
+    } catch (_err) {
+      // Non-fatal
+    }
+  }
+
+  if (btnRefreshDiff) btnRefreshDiff.addEventListener("click", loadRunDiff);
+
+  async function loadRunHistory() {
+    try {
+      const resp = await apiFetch("/api/runs/history?limit=15");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (!runHistoryTbody) return;
+      runHistoryTbody.textContent = "";
+      const runs = data.runs || [];
+      if (runs.length === 0) {
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 5;
+        td.className = "muted";
+        td.textContent = "No pipeline runs recorded yet.";
+        tr.appendChild(td);
+        runHistoryTbody.appendChild(tr);
+        return;
+      }
+      runs.forEach((run) => {
+        const tr = document.createElement("tr");
+        const tdTs = document.createElement("td");
+        tdTs.textContent = run.timestamp || "—";
+        const tdRows = document.createElement("td");
+        tdRows.textContent = String(run.total_output_rows ?? "—");
+        const tdCache = document.createElement("td");
+        tdCache.textContent = `${run.cache_hits ?? 0} / ${run.cache_misses ?? 0}`;
+        const tdVal = document.createElement("td");
+        const valBadge = document.createElement("span");
+        valBadge.className = `badge ${run.validation_passed ? "badge-ok" : "badge-warn"}`;
+        valBadge.textContent = run.validation_passed ? "Passed" : "Warnings";
+        tdVal.appendChild(valBadge);
+        const tdFile = document.createElement("td");
+        tdFile.textContent = run.output_filename || "—";
+        tr.append(tdTs, tdRows, tdCache, tdVal, tdFile);
+        runHistoryTbody.appendChild(tr);
+      });
+    } catch (_err) {
+      // Non-fatal
+    }
+  }
+
   // --- Periodic Heartbeat (30s) ---
   setInterval(() => {
     apiFetch("/api/heartbeat", { method: "POST" }).catch(() => {});
@@ -761,5 +1350,6 @@
   updateCliPreview();
   refreshInventory();
   loadRules();
+  loadCacheEntries();
   connectJobStream();
 })();

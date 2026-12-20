@@ -98,12 +98,13 @@ These files provide taxonomy, historical context, and rules for LLM categorizati
 ### 2.5 Text Rule Files
 * `personal_soft_filter_keywords.txt`: List of custom keywords/semantic concepts to soft-filter as personal items.
 * `personal_soft_filter_exclusions.txt`: List of concepts to explicitly exclude from being soft-filtered.
-* `category_hints.txt`: Custom instructions to override or steer LLM categorizations.
+* `category_hints.txt`: Custom instructions to override or steer LLM categorizations. Supports both natural-language semantic hints and optional deterministic fast-path directives (`EXACT: <pattern> => <Allowed Category>` or `CONTAINS: <pattern> => <Allowed Category>`, with optional `| SIGN: expense|credit` and `| FILTER: <reason>` modifiers) validated against `Categories.csv`.
 
 ### 2.6 Auxiliary Reference Cache & State Files
-* `merchant_cache.json` (git-ignored): Incremental JSON cache mapping normalized merchant names to Gemini categorization objects (`category`, `categorization_explanation`, `flag`, `suggested_filter`, `filter_reason`). Saved incrementally after each 50-merchant batch and automatically invalidated when active rules change.
-* `.keywords_hash` (git-ignored): SHA-256 digest of the sorted active lines across `personal_soft_filter_keywords.txt`, `personal_soft_filter_exclusions.txt`, and `category_hints.txt`, used to detect rule changes and trigger `merchant_cache.json` invalidation.
-* `archive/` (git-ignored): Timestamped backups (`Order History_YYYYMMDD_HHMMSS.csv`, `Refund Details_YYYYMMDD_HHMMSS.csv`) automatically created when replacing Amazon reference CSVs via the UI; retains the last 3 backups per file.
+* `merchant_cache.json` (git-ignored): Incremental atomic JSON cache mapping direction-aware normalized keys (`MERCHANT||expense` / `MERCHANT||credit`, with backwards-compatible legacy `MERCHANT` string fallback) to categorization objects (`category`, `categorization_explanation`, `flag`, `suggested_filter`, `filter_reason`, optional `locked`, `source` in `llm | register | manual`, and `updated_at`). Unlocked entries are invalidated when active rules change; `locked: true` entries are preserved across rule edits.
+* `.keywords_hash` (git-ignored): SHA-256 digest of the sorted active lines across `personal_soft_filter_keywords.txt`, `personal_soft_filter_exclusions.txt`, and `category_hints.txt`, used to detect rule changes and trigger selective `merchant_cache.json` invalidation.
+* `archive/` (git-ignored): Timestamped backups (`Order History_YYYYMMDD_HHMMSS.csv`, `Refund Details_YYYYMMDD_HHMMSS.csv`) automatically created when replacing Amazon reference CSVs via the UI (including direct Amazon `.zip` archive uploads); retains the last 3 backups per file.
+* `data/raw/archive/manual_<YYYYMMDD_HHMMSS>/` (git-ignored): Safe archive destination for stale or unrecognized raw CSVs moved via the UI's File Intake & Inventory tab.
 
 ## 3. Output Data (`data/processed/`)
 

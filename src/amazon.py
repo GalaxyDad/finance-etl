@@ -1,5 +1,6 @@
 import os
 from collections import Counter
+from datetime import timedelta
 import polars as pl
 import logging
 
@@ -17,6 +18,8 @@ class AmazonProcessor:
         self.register_df = None
         self.personal_items_profile = set()
         self.reconciled_order_ids = set()
+        self.max_order_ship_date = None
+        self.unmatched_diagnostics: list[dict] = []
         
         self._load_data()
         self._build_profile()
@@ -36,6 +39,8 @@ class AmazonProcessor:
                     pl.col("Total Amount").str.replace_all(r'[\$,]', '').cast(pl.Float64, strict=False)
                 ).drop_nulls(subset=["Ship Date", "Total Amount"])
                 self.orders_df = df
+                if len(df) > 0:
+                    self.max_order_ship_date = df["Ship Date"].max()
             except Exception as e:
                 logger.error(f"Failed to load {self.orders_path}: {e}")
                 
@@ -163,11 +168,92 @@ class AmazonProcessor:
             return sorted_items
         return [sorted_items[int(i * len(sorted_items) / 50)] for i in range(50)]
 
+    def get_unmatched_diagnostics(self) -> list[dict]:
+        """Return structured diagnostic reasons for unexpanded Amazon charges from the last run."""
+        return list(self.unmatched_diagnostics)
+
+    def _diagnose_unmatched(
+        self,
+        date,
+        amount: float,
+        merchant: str,
+        account: str,
+        orders_list: list[dict],
+        refunds_list: list[dict],
+        used_shipments: set,
+        used_refunds: set,
+    ) -> dict:
+        if amount < 0:
+            if self.orders_df is None or len(self.orders_df) == 0:
+                reason = "Order History.csv is missing or empty"
+            elif self.max_order_ship_date is not None and date is not None and date > self.max_order_ship_date:
+                reason = f"Stale export: Order History.csv max Ship Date is {self.max_order_ship_date}"
+            else:
+                reason = "No matching shipment within [-3, +7] days and $0.05 tolerance"
+                best_delta_candidate = None
+                best_window_candidate = None
+                target_total = abs(amount)
+                for ship_row in orders_list:
+                    ship_key = (ship_row["Order ID"], ship_row["Ship Date"], ship_row["Carrier Name & Tracking Number"])
+                    if ship_key in used_shipments or ship_row["Ship Date"] is None or date is None:
+                        continue
+                    days_diff = (date - ship_row["Ship Date"]).days
+                    ship_total = float(ship_row["Shipment Total"])
+                    amt_diff = abs(ship_total - target_total)
+                    if -14 <= days_diff <= 21:
+                        if best_delta_candidate is None or amt_diff < best_delta_candidate[0]:
+                            best_delta_candidate = (amt_diff, ship_total, days_diff, ship_row["Order ID"])
+                    if amt_diff <= 0.05:
+                        if best_window_candidate is None or abs(days_diff) < abs(best_window_candidate[0]):
+                            best_window_candidate = (days_diff, ship_row["Order ID"])
+                if best_window_candidate is not None:
+                    days_diff, oid = best_window_candidate
+                    reason = f"Exact amount match ({oid}) outside posting window ({days_diff:+d} days)"
+                elif best_delta_candidate is not None and best_delta_candidate[0] <= max(25.0, target_total * 0.5):
+                    amt_diff, ship_total, days_diff, oid = best_delta_candidate
+                    signed_delta = round(ship_total - target_total, 2)
+                    reason = f"Nearest shipment {oid} ({days_diff:+d}d) differs by ${signed_delta:+.2f} (possible gift card/promo)"
+        else:
+            if self.refunds_df is None or len(self.refunds_df) == 0:
+                reason = "Refund Details.csv is missing or empty"
+            else:
+                reason = "No matching refund within [-3, +7] days and $0.05 tolerance"
+                best_delta_candidate = None
+                best_window_candidate = None
+                for ref_row in refunds_list:
+                    ref_key = (ref_row["Order ID"], ref_row["Refund Date"])
+                    if ref_key in used_refunds or ref_row["Refund Date"] is None or date is None:
+                        continue
+                    days_diff = (date - ref_row["Refund Date"]).days
+                    ref_total = float(ref_row["Refund Total"])
+                    amt_diff = abs(ref_total - amount)
+                    if -14 <= days_diff <= 21:
+                        if best_delta_candidate is None or amt_diff < best_delta_candidate[0]:
+                            best_delta_candidate = (amt_diff, ref_total, days_diff, ref_row["Order ID"])
+                    if amt_diff <= 0.05:
+                        if best_window_candidate is None or abs(days_diff) < abs(best_window_candidate[0]):
+                            best_window_candidate = (days_diff, ref_row["Order ID"])
+                if best_window_candidate is not None:
+                    days_diff, oid = best_window_candidate
+                    reason = f"Exact refund match ({oid}) outside posting window ({days_diff:+d} days)"
+                elif best_delta_candidate is not None and best_delta_candidate[0] <= max(25.0, amount * 0.5):
+                    amt_diff, ref_total, days_diff, oid = best_delta_candidate
+                    reason = f"Nearest refund {oid} ({days_diff:+d}d) differs by ${ref_total - amount:+.2f}"
+
+        return {
+            "date": str(date) if date is not None else "",
+            "amount": round(float(amount), 2),
+            "merchant": merchant,
+            "account": account,
+            "reason": reason,
+        }
+
     def process_transactions(self, bank_df: pl.DataFrame) -> pl.DataFrame:
         """
         Takes raw bank transactions. Matches generic Amazon transactions 
         to shipments/refunds and expands them into product-level rows.
         """
+        self.unmatched_diagnostics = []
         if len(bank_df) == 0:
             return bank_df
             
@@ -299,6 +385,70 @@ class AmazonProcessor:
                     used_shipments.add(best_ship_key)
                     if ship_row["Order ID"]:
                         matched_purchase_orders.add(ship_row["Order ID"])
+                else:
+                    # Second-pass order-level fallback for combined multi-shipment charges sharing an Order ID
+                    unused_by_order: dict[str, list[dict]] = {}
+                    for ship_row in orders_list:
+                        oid = ship_row["Order ID"]
+                        if not oid:
+                            continue
+                        ship_key = (oid, ship_row["Ship Date"], ship_row["Carrier Name & Tracking Number"])
+                        if ship_key in used_shipments:
+                            continue
+                        unused_by_order.setdefault(oid, []).append(ship_row)
+
+                    best_order_ships = None
+                    for tol in (0.01, 0.05):
+                        for oid, ships in unused_by_order.items():
+                            if len(ships) < 2:
+                                continue
+                            ship_dates = [s["Ship Date"] for s in ships if s["Ship Date"] is not None]
+                            if not ship_dates or date is None:
+                                continue
+                            min_sd = min(ship_dates)
+                            max_sd = max(ship_dates)
+                            # Allow charge date within [-3, +7] days of the order's shipment span
+                            if not ((min_sd - timedelta(days=3)) <= date <= (max_sd + timedelta(days=7))):
+                                continue
+                            order_total = -sum(float(s["Shipment Total"]) for s in ships)
+                            if abs(order_total - amount) <= tol:
+                                best_order_ships = (oid, ships)
+                                break
+                        if best_order_ships is not None:
+                            break
+
+                    if best_order_ships is not None:
+                        oid, ships = best_order_ships
+                        combined_items = []
+                        for s in ships:
+                            combined_items.extend(zip(s["Product Name"], s["Total Amount"], s["Original Quantity"]))
+                        raw_item_sum = sum(-float(p) for _, p, _ in combined_items)
+                        residual = round(amount - raw_item_sum, 2)
+                        for idx, (base_prod_name, prod_amount, qty_str) in enumerate(combined_items):
+                            new_row = dict(row)
+                            item_key = (oid, base_prod_name)
+                            is_refunded = refunded_items_counts[item_key] > 0
+                            if is_refunded:
+                                refunded_items_counts[item_key] -= 1
+                            try:
+                                qty = int(qty_str)
+                            except (ValueError, TypeError):
+                                qty = 1
+                            prod_name_display = f"{qty}x {base_prod_name}" if (qty > 1 and base_prod_name) else base_prod_name
+                            new_row["Transaction Details"] = prod_name_display if prod_name_display else merchant
+                            new_row["Note"] = "Amazon"
+                            adj_amount = -float(prod_amount)
+                            if idx == len(combined_items) - 1 and abs(residual) > 0:
+                                adj_amount = round(adj_amount + residual, 2)
+                            new_row["Amount"] = adj_amount
+                            if is_refunded:
+                                new_row["Suggested Filter"] = "Yes"
+                                new_row["Filter Reason"] = "Refunded Item"
+                            new_rows.append(new_row)
+                        for s in ships:
+                            used_shipments.add((s["Order ID"], s["Ship Date"], s["Carrier Name & Tracking Number"]))
+                        matched_purchase_orders.add(oid)
+                        matched = True
                             
             elif is_amazon and amount > 0 and refunds_list:
                 best_ref_row = None
@@ -346,6 +496,20 @@ class AmazonProcessor:
                 new_row = dict(row)
                 if is_amazon:
                     new_row["Note"] = "Amazon Refund" if amount > 0 else "Amazon"
+                    lower_merch = merchant.lower() if isinstance(merchant, str) else ""
+                    if "prime member" not in lower_merch and "kindle" not in lower_merch:
+                        self.unmatched_diagnostics.append(
+                            self._diagnose_unmatched(
+                                date=date,
+                                amount=amount,
+                                merchant=merchant,
+                                account=row.get("Account", ""),
+                                orders_list=orders_list,
+                                refunds_list=refunds_list,
+                                used_shipments=used_shipments,
+                                used_refunds=used_refunds,
+                            )
+                        )
                 elif "Note" not in new_row:
                     new_row["Note"] = ""
                 new_rows.append(new_row)

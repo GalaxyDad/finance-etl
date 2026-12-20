@@ -275,3 +275,46 @@ class SafePathPolicy:
 
     def atomic_write_text(self, target_path: Path, text: str) -> None:
         self.atomic_write_bytes(target_path, text.encode("utf-8"))
+
+    def atomic_write_latest_ledger(self, data: bytes) -> Path:
+        """Atomically overwrite strictly data/processed/consolidated_ledger_latest.csv."""
+        resolved = self._assert_no_symlinks_and_confined(
+            self.processed_dir, self.processed_dir / "consolidated_ledger_latest.csv"
+        )
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        tmp_name: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=resolved.parent,
+                prefix=".tmp_",
+                delete=False,
+            ) as tmp_file:
+                tmp_name = tmp_file.name
+                tmp_file.write(data)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.replace(tmp_name, resolved)
+            tmp_name = None
+        finally:
+            if tmp_name is not None and os.path.exists(tmp_name):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+        return resolved
+
+    def archive_raw_csv(self, filename: str, batch_name: str) -> Path:
+        """Safely move a raw CSV file into data/raw/archive/<batch_name>/<filename>."""
+        clean_batch = self._validate_clean_filename(batch_name)
+        if not all(ch.isalnum() or ch in ("_", "-") for ch in clean_batch):
+            raise SecurityViolationError(f"Invalid archive batch name: {batch_name!r}")
+        src_path = self.resolve_raw_csv(filename)
+        if not src_path.is_file():
+            raise FileNotFoundError(f"Raw CSV not found: {filename}")
+        archive_dir = self.raw_dir / "archive"
+        batch_dir = self._assert_no_symlinks_and_confined(archive_dir, archive_dir / clean_batch)
+        dest_path = self._assert_no_symlinks_and_confined(batch_dir, batch_dir / src_path.name)
+        batch_dir.mkdir(parents=True, exist_ok=True)
+        os.replace(src_path, dest_path)
+        return dest_path

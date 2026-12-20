@@ -37,6 +37,9 @@
       <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="rules-hints">
         Rules &amp; Hints
       </button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="review-diff">
+        Review &amp; Diff
+      </button>
       <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="workflow-guide">
         Workflow &amp; Guide
       </button>
@@ -108,6 +111,10 @@
             <input type="checkbox" id="opt-abort-validation" name="abort_on_validation_failure">
             <span><strong>--abort-on-validation-failure</strong><small>Exit non-zero if validation fails</small></span>
           </label>
+          <label class="toggle-item">
+            <input type="checkbox" id="opt-sync-cache" name="sync_cache_from_register">
+            <span><strong>--sync-cache-from-register</strong><small>Lock cache overrides from register first</small></span>
+          </label>
 
           <label class="input-item">
             <span>--lookback-days (0–365)</span>
@@ -130,6 +137,16 @@
         <div class="cli-preview-row">
           <code id="cli-preview" class="cli-preview">./run.sh --since-last-register</code>
           <button id="btn-run-pipeline" type="button" class="btn btn-primary">Run Pipeline</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Account Coverage Health</h2>
+          <span class="muted">Checks all 5 expected bank accounts for missing or stale data</span>
+        </div>
+        <div id="coverage-strip" class="coverage-strip">
+          <span class="muted">Loading account coverage...</span>
         </div>
       </div>
 
@@ -164,12 +181,12 @@
           <span class="muted">Auto-routes bank statements to data/raw/ and reference CSVs to data/reference/</span>
         </div>
         <div id="drop-zone" class="drop-zone" tabindex="0" role="button" aria-label="Drop CSV files here or click to browse">
-          <p class="drop-zone-title">Drop bank statements or reference CSVs here</p>
+          <p class="drop-zone-title">Drop bank statements, reference CSVs, or Amazon .zip archive here</p>
           <p class="drop-zone-sub">
-            Supports Rogers, Simplii, CIBC, Wealthsimple Custom Activity CSVs, Categories, Transaction Register, Order History, and Refund Details.
+            Supports Rogers, Simplii, CIBC, Wealthsimple Custom Activity CSVs, Categories, Transaction Register, Order History, Refund Details, and Amazon.ca privacy <code>.zip</code> exports.
           </p>
-          <button id="btn-browse-files" type="button" class="btn btn-primary">Choose CSV Files</button>
-          <input id="file-input" type="file" accept=".csv" multiple class="sr-only">
+          <button id="btn-browse-files" type="button" class="btn btn-primary">Choose CSV / ZIP Files</button>
+          <input id="file-input" type="file" accept=".csv,.zip" multiple class="sr-only">
         </div>
         <ul id="upload-results" class="upload-results"></ul>
       </div>
@@ -187,7 +204,12 @@
       <div class="card">
         <div class="card-header">
           <h2>Staged Raw Bank CSVs (data/raw/)</h2>
-          <span id="archived-batches-pill" class="badge badge-neutral">0 archived batches</span>
+          <div class="inline-actions">
+            <span id="archived-batches-pill" class="badge badge-neutral">0 archived batches</span>
+            <button id="btn-archive-unrecognized" type="button" class="btn btn-secondary btn-sm">
+              Archive Unrecognized
+            </button>
+          </div>
         </div>
         <div class="table-wrap">
           <table class="data-table">
@@ -198,10 +220,11 @@
                 <th>Rows</th>
                 <th>Size</th>
                 <th>Last Updated</th>
+                <th>Action</th>
               </tr>
             </thead>
             <tbody id="raw-files-tbody">
-              <tr><td colspan="5" class="muted">Loading...</td></tr>
+              <tr><td colspan="6" class="muted">Loading...</td></tr>
             </tbody>
           </table>
         </div>
@@ -249,14 +272,152 @@
           </button>
         </div>
         <p id="rule-description" class="muted rule-note">
-          Lines starting with <code>#</code> are comments. Editing active rules automatically invalidates
-          <code>merchant_cache.json</code> so the next run re-evaluates transactions; comment-only edits preserve the cache.
+          Lines starting with <code>#</code> are comments. In <code>category_hints.txt</code> you may also add deterministic fast-path directives
+          like <code>CONTAINS: BELL CANADA =&gt; Bills &amp; Utilities: Internet</code> (optional <code>| SIGN: expense|credit | FILTER: reason</code>).
+          Editing active rules evicts unlocked cache entries while preserving locked entries; comment-only edits preserve the entire cache.
         </p>
         <div id="rule-cache-banner" class="toast-banner hidden"></div>
         <textarea id="rule-editor-textarea" class="rule-textarea" rows="14" spellcheck="false" placeholder="Select a rule file to edit..."></textarea>
         <div class="rule-actions">
           <span id="rule-save-status" class="muted">Active rules: 0</span>
           <button id="btn-save-rule" type="button" class="btn btn-primary">Save Rule File</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Merchant Cache Inspector</h2>
+          <div class="inline-actions">
+            <span id="cache-locked-pill" class="badge badge-neutral">0 locked</span>
+            <button id="btn-sync-cache-register" type="button" class="btn btn-secondary btn-sm">
+              Sync from Register
+            </button>
+          </div>
+        </div>
+        <div class="toolbar-row">
+          <input id="cache-search-input" type="search" class="log-filter" placeholder="Search merchant or category...">
+          <label class="autoscroll-toggle">
+            <input id="cache-locked-only" type="checkbox">
+            <span>Locked only</span>
+          </label>
+          <button id="btn-refresh-cache" type="button" class="btn btn-secondary btn-sm">Refresh</button>
+        </div>
+        <div class="table-wrap table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Merchant</th>
+                <th>Direction</th>
+                <th>Category</th>
+                <th>Filter</th>
+                <th>Source / Lock</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="cache-inspector-tbody">
+              <tr><td colspan="6" class="muted">Loading merchant cache...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 4: Review & Diff -->
+    <section id="tab-review-diff" class="tab-panel" role="tabpanel">
+      <div class="card">
+        <div class="card-header">
+          <h2>Pre-Paste Review Workbench</h2>
+          <div class="inline-actions">
+            <button id="btn-refresh-review" type="button" class="btn btn-secondary btn-sm">Refresh</button>
+            <button id="btn-copy-reviewed-all" type="button" class="btn btn-secondary btn-sm">Copy All TSV</button>
+            <button id="btn-copy-reviewed-unfiltered" type="button" class="btn btn-secondary btn-sm">Copy Unfiltered Only</button>
+            <button id="btn-save-review" type="button" class="btn btn-primary btn-sm">Save Edits</button>
+          </div>
+        </div>
+        <div id="review-summary-strip" class="coverage-strip">
+          <span class="muted">Loading consolidated_ledger_latest.csv...</span>
+        </div>
+        <div class="toolbar-row">
+          <div class="filter-pills" id="review-filter-pills">
+            <button type="button" class="btn btn-secondary btn-sm filter-pill active" data-review-filter="needs-review">Needs Review</button>
+            <button type="button" class="btn btn-secondary btn-sm filter-pill" data-review-filter="soft-filtered">Soft-Filtered</button>
+            <button type="button" class="btn btn-secondary btn-sm filter-pill" data-review-filter="unexpanded-amazon">Unexpanded Amazon</button>
+            <button type="button" class="btn btn-secondary btn-sm filter-pill" data-review-filter="all">All Rows</button>
+          </div>
+          <input id="review-search-input" type="search" class="log-filter" placeholder="Search rows...">
+          <label class="autoscroll-toggle">
+            <input id="opt-pin-edits-cache" type="checkbox" checked>
+            <span>Pin edits to merchant cache</span>
+          </label>
+        </div>
+        <div class="table-wrap table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Transaction Details</th>
+                <th>Amount</th>
+                <th>Account</th>
+                <th>Category</th>
+                <th>Filter</th>
+                <th>Filter Reason</th>
+                <th>Flag / Note</th>
+              </tr>
+            </thead>
+            <tbody id="review-tbody">
+              <tr><td colspan="8" class="muted">Loading latest ledger...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Changes vs. Previous Run</h2>
+          <button id="btn-refresh-diff" type="button" class="btn btn-secondary btn-sm">Refresh Diff</button>
+        </div>
+        <div id="run-diff-summary" class="summary-strip muted">Loading run diff...</div>
+        <div id="run-diff-tables" class="diff-section hidden">
+          <h3 class="sub-heading">Category Changes</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr><th>Date</th><th>Merchant</th><th>Amount</th><th>Previous</th><th>Current</th></tr>
+              </thead>
+              <tbody id="diff-category-tbody"></tbody>
+            </table>
+          </div>
+          <h3 class="sub-heading">Suggested Filter Changes</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr><th>Date</th><th>Merchant</th><th>Amount</th><th>Previous</th><th>Current</th><th>Reason</th></tr>
+              </thead>
+              <tbody id="diff-filter-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Recent Run History</h2>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Timestamp</th>
+                <th>Rows</th>
+                <th>Cache Hits / Misses</th>
+                <th>Validation</th>
+                <th>Output File</th>
+              </tr>
+            </thead>
+            <tbody id="run-history-tbody">
+              <tr><td colspan="5" class="muted">Loading run history...</td></tr>
+            </tbody>
+          </table>
         </div>
       </div>
     </section>
@@ -426,7 +587,7 @@
               <li><code>Order History.csv</code> — shipments, <code>Product Name</code>, <code>Total Amount</code>, <code>Original Quantity</code>, and <code>Ship Date</code>.</li>
               <li><code>Refund Details.csv</code> — returns/adjustments with <code>Order ID</code>, <code>Refund Date</code>, <code>Refund Amount</code>, and <code>Reversal Status</code>.</li>
             </ul>
-            Upload both <code>.csv</code> files in <strong>File Intake &amp; Inventory</strong> (note: <code>.zip</code> archives are rejected directly — always unzip first).
+            Upload both <code>.csv</code> files in <strong>File Intake &amp; Inventory</strong> — or drop the Amazon.ca privacy <code>.zip</code> archive directly and the app will safely extract only those two CSVs.
           </li>
         </ol>
 
@@ -521,8 +682,9 @@
             <code>data/processed/consolidated_ledger_&lt;timestamp&gt;_&lt;id&gt;.csv</code>, updates <code>consolidated_ledger_latest.csv</code> (retaining the last 3 runs by default via <code>--keep-last</code>), and copies 13-column TSV rows (with a header row) to your macOS clipboard via <code>pbcopy</code> (unless <code>--no-clipboard</code> is checked). You can re-copy anytime with <strong>Copy Latest Output to Clipboard</strong> in the top bar, then press <code>Cmd+V</code> into the <strong>Jenn Mike Finance Tracker</strong> Google Sheet.
           </li>
           <li>
-            <strong>Review Flags &amp; Soft Filters in the Sheet:</strong>
+            <strong>Review Flags &amp; Soft Filters in Review &amp; Diff or Google Sheets:</strong>
             <ul>
+              <li>Use the <strong>Review &amp; Diff</strong> tab to triage flagged, uncategorized, soft-filtered, and unexpanded Amazon rows inline, pin overrides directly to <code>merchant_cache.json</code>, inspect changes vs. the previous run, and copy either all rows or unfiltered-only rows as TSV.</li>
               <li>Filter <code>Suggested Filter = "Yes"</code> to verify personal items, refunded items, credit card payments, and paired cross-account transfers (<code>Matched Transfer (&lt;Account A&gt; &lt;-&gt; &lt;Account B&gt;)</code>). External income (payroll, salary, interest, bank bonuses) is explicitly protected from soft-filtering.</li>
               <li>Review non-empty <code>LLM Categorization Flag</code> entries (and any <code>UNCATEGORIZED</code> rows) where Gemini noted uncertainty.</li>
             </ul>

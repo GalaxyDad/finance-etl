@@ -262,4 +262,42 @@ O-PRIOR-SHARED,2026-07-05,85.00,Completed
     assert round(result["Amount"].sum(), 2) == round(bank_df["Amount"].sum(), 2)
 
 
+def test_amazon_order_level_fallback_and_diagnostics(tmp_path):
+    ref_dir = str(tmp_path)
+    orders_data = """Order ID,Ship Date,Carrier Name & Tracking Number,Total Amount,Product Name,Original Quantity
+O-SPLIT,2026-07-01,UPS-1,30.00,Split Item A,1
+O-SPLIT,2026-07-02,UPS-2,20.00,Split Item B,1
+O-GIFT,2026-07-10,UPS-3,60.00,Gift Card Item,1
+O-LATE,2026-06-10,UPS-4,42.50,Late Posting Item,1
+O-LATEST,2026-07-20,UPS-5,99.99,Latest Export Item,1
+"""
+    (tmp_path / "Order History.csv").write_text(orders_data, encoding="utf-8")
+
+    processor = AmazonProcessor(ref_dir)
+    bank_df = pl.DataFrame({
+        "Date": [
+            date(2026, 7, 3),   # Matches combined O-SPLIT ($30 + $20 = $50)
+            date(2026, 7, 11),  # Gift card partial charge ($45 vs $60)
+            date(2026, 6, 25),  # Exact match O-LATE ($42.50) outside posting window (+15d)
+            date(2026, 8, 5),   # After max Ship Date (2026-07-10) -> stale export
+        ],
+        "Transaction Details": ["AMZN Mktp CA", "AMZN Mktp CA", "AMZN Mktp CA", "AMZN Mktp CA"],
+        "Amount": [-50.00, -45.00, -42.50, -19.99],
+        "Account": ["rogers_cc", "rogers_cc", "rogers_cc", "rogers_cc"],
+    })
+
+    result = processor.process_transactions(bank_df)
+    assert "Split Item A" in result["Transaction Details"].to_list()
+    assert "Split Item B" in result["Transaction Details"].to_list()
+    assert round(result["Amount"].sum(), 2) == round(bank_df["Amount"].sum(), 2)
+
+    diagnostics = processor.get_unmatched_diagnostics()
+    assert len(diagnostics) == 3
+    reasons = [d["reason"] for d in diagnostics]
+    assert any("differs by $+15.00" in r for r in reasons)
+    assert any("outside posting window (+15 days)" in r for r in reasons)
+    assert any("Stale export" in r for r in reasons)
+
+
+
 

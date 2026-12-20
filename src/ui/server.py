@@ -22,11 +22,24 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from src.ui.files import (
     FileOverwriteConflictError,
     IntakeValidationError,
+    archive_raw_files,
+    diff_latest_ledgers,
     get_data_inventory,
+    get_latest_ledger,
+    get_run_history,
     recopy_latest_to_clipboard,
-    save_intake_csv,
+    save_intake_upload,
+    update_latest_ledger,
 )
-from src.ui.rules import get_rule, list_rules, save_rule
+from src.ui.rules import (
+    delete_cache_entry,
+    get_rule,
+    list_cache_entries,
+    list_rules,
+    save_rule,
+    sync_cache_entries_from_register,
+    update_cache_entry,
+)
 from src.ui.runner import JobBusyError, JobRunner
 from src.ui.security import (
     ALLOWED_STATIC_ASSETS,
@@ -206,6 +219,90 @@ class FinanceETLRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, list_rules(self.server.path_policy))
             return
 
+        if path == "/api/cache":
+            query = parse_qs(parsed.query, keep_blank_values=True)
+            search_q = query.get("q", [""])[0]
+            only_locked = query.get("locked", ["0"])[0].lower() in ("1", "true", "yes")
+            self.server.touch_activity()
+            self._send_json(200, list_cache_entries(self.server.path_policy, query=search_q, only_locked=only_locked))
+            return
+
+        if path == "/api/output/latest":
+            self.server.touch_activity()
+            try:
+                data = get_latest_ledger(self.server.path_policy)
+            except (IntakeValidationError, SecurityViolationError) as exc:
+                self._send_json(422, {"error": str(exc)})
+                return
+            self._send_json(200, data)
+            return
+
+        if path == "/api/runs/history":
+            query = parse_qs(parsed.query, keep_blank_values=True)
+            raw_limit = query.get("limit", ["20"])[0]
+            try:
+                limit = int(raw_limit)
+            except ValueError:
+                limit = 20
+            self.server.touch_activity()
+            self._send_json(200, get_run_history(self.server.path_policy, limit=limit))
+            return
+
+        if path == "/api/runs/diff":
+            self.server.touch_activity()
+            self._send_json(200, diff_latest_ledgers(self.server.path_policy))
+            return
+
+        if path == "/api/cache/entry":
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Request body must be valid JSON."})
+                return
+            if not isinstance(payload, dict):
+                self._send_json(400, {"error": "JSON body must be an object."})
+                return
+            try:
+                result = update_cache_entry(
+                    self.server.path_policy,
+                    key=payload.get("key", ""),
+                    category=payload.get("category", ""),
+                    suggested_filter=payload.get("suggested_filter", "No"),
+                    filter_reason=payload.get("filter_reason", ""),
+                    locked=bool(payload.get("locked", True)),
+                )
+            except (ValueError, SecurityViolationError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self.server.touch_activity()
+            self._send_json(200, result)
+            return
+
+        if path == "/api/output/latest":
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Request body must be valid JSON."})
+                return
+            if not isinstance(payload, dict) or "updates" not in payload:
+                self._send_json(400, {"error": "JSON body must contain an 'updates' list."})
+                return
+            try:
+                result = update_latest_ledger(
+                    self.server.path_policy,
+                    updates=payload["updates"],
+                    pin_to_cache=bool(payload.get("pin_to_cache", False)),
+                )
+            except FileNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            except (ValueError, IntakeValidationError, SecurityViolationError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self.server.touch_activity()
+            self._send_json(200, result)
+            return
+
         if path.startswith("/api/rules/"):
             rule_id = unquote(path[len("/api/rules/") :])
             try:
@@ -324,7 +421,7 @@ class FinanceETLRequestHandler(BaseHTTPRequestHandler):
             filename = unquote(raw_filename)
             allow_overwrite = (self.headers.get("X-Allow-Overwrite") or "").strip().lower() == "true"
             try:
-                result = save_intake_csv(
+                result = save_intake_upload(
                     self.server.path_policy,
                     filename=filename,
                     content=body,
@@ -340,9 +437,64 @@ class FinanceETLRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, result)
             return
 
-        if path == "/api/actions/clipboard":
+        if path == "/api/files/raw/archive":
             try:
-                result = recopy_latest_to_clipboard(self.server.path_policy)
+                payload = json.loads(body.decode("utf-8")) if body else {}
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Request body must be valid JSON."})
+                return
+            filenames = payload.get("filenames") if isinstance(payload, dict) else None
+            try:
+                result = archive_raw_files(self.server.path_policy, filenames)
+            except (IntakeValidationError, SecurityViolationError) as exc:
+                self._send_json(422, {"error": str(exc)})
+                return
+            self.server.touch_activity()
+            self._send_json(200, result)
+            return
+
+        if path == "/api/cache/evict":
+            try:
+                payload = json.loads(body.decode("utf-8")) if body else {}
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Request body must be valid JSON."})
+                return
+            key = payload.get("key") if isinstance(payload, dict) else None
+            try:
+                result = delete_cache_entry(self.server.path_policy, key)
+            except KeyError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            except (ValueError, SecurityViolationError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self.server.touch_activity()
+            self._send_json(200, result)
+            return
+
+        if path == "/api/cache/sync-register":
+            try:
+                result = sync_cache_entries_from_register(self.server.path_policy)
+            except Exception as exc:
+                logger.exception("Register cache sync failed")
+                self._send_json(500, {"error": f"Failed to sync cache from register: {exc}"})
+                return
+            self.server.touch_activity()
+            self._send_json(200, result)
+            return
+
+        if path == "/api/actions/clipboard":
+            exclude_filtered = False
+            if body:
+                try:
+                    payload = json.loads(body.decode("utf-8"))
+                    if isinstance(payload, dict):
+                        exclude_filtered = bool(payload.get("exclude_filtered", False))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._send_json(400, {"error": "Request body must be valid JSON."})
+                    return
+            try:
+                result = recopy_latest_to_clipboard(self.server.path_policy, exclude_filtered=exclude_filtered)
             except FileNotFoundError as exc:
                 self._send_json(404, {"error": str(exc)})
                 return
@@ -400,6 +552,56 @@ class FinanceETLRequestHandler(BaseHTTPRequestHandler):
 
         body = self._read_request_body()
         path = urlsplit(self.path).path
+
+        if path == "/api/cache/entry":
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Request body must be valid JSON."})
+                return
+            if not isinstance(payload, dict):
+                self._send_json(400, {"error": "JSON body must be an object."})
+                return
+            try:
+                result = update_cache_entry(
+                    self.server.path_policy,
+                    key=payload.get("key", ""),
+                    category=payload.get("category", ""),
+                    suggested_filter=payload.get("suggested_filter", "No"),
+                    filter_reason=payload.get("filter_reason", ""),
+                    locked=bool(payload.get("locked", True)),
+                )
+            except (ValueError, SecurityViolationError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self.server.touch_activity()
+            self._send_json(200, result)
+            return
+
+        if path == "/api/output/latest":
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Request body must be valid JSON."})
+                return
+            if not isinstance(payload, dict) or "updates" not in payload:
+                self._send_json(400, {"error": "JSON body must contain an 'updates' list."})
+                return
+            try:
+                result = update_latest_ledger(
+                    self.server.path_policy,
+                    updates=payload["updates"],
+                    pin_to_cache=bool(payload.get("pin_to_cache", False)),
+                )
+            except FileNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            except (ValueError, IntakeValidationError, SecurityViolationError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self.server.touch_activity()
+            self._send_json(200, result)
+            return
 
         if path.startswith("/api/rules/"):
             rule_id = unquote(path[len("/api/rules/") :])

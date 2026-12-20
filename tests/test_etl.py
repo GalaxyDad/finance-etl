@@ -1,3 +1,4 @@
+import json
 import os
 import polars as pl
 from src.etl import process_bank_data, call_gemini_categorization, format_output, validate_pipeline, check_and_update_keywords_hash
@@ -891,6 +892,158 @@ def test_copy_to_macos_clipboard_includes_header_row():
         assert cols[1] == "2026-10-01"
         assert cols[2] == "WALMART SUPERCENTER"
         assert cols[3] == "45.67"
+
+
+def test_direction_aware_cache_and_legacy_fallback(mock_data_dir, monkeypatch):
+    import datetime
+    from unittest.mock import MagicMock
+    from src.etl import (
+        make_merchant_cache_key,
+        lookup_merchant_cache,
+        load_merchant_cache,
+        call_gemini_categorization,
+        format_output,
+    )
+
+    ref_dir = mock_data_dir["reference_dir"]
+    cache_path = os.path.join(ref_dir, "merchant_cache.json")
+    exp_key = make_merchant_cache_key("JENN GORDON", "expense")
+    cred_key = make_merchant_cache_key("JENN GORDON", "credit")
+    with open(cache_path, "w", encoding="utf-8") as f:
+        json.dump({
+            exp_key: {"category": "Misc Expenses: Misc Expenses", "categorization_explanation": "Outflow", "flag": "", "suggested_filter": "No", "filter_reason": ""},
+            cred_key: {"category": "Kids: Babysitter & Daycare", "categorization_explanation": "Inflow", "flag": "", "suggested_filter": "No", "filter_reason": ""},
+            "LEGACY STORE": {"category": "Food & Dining: Groceries", "categorization_explanation": "Legacy", "flag": "", "suggested_filter": "No", "filter_reason": ""},
+        }, f)
+
+    loaded = load_merchant_cache(ref_dir)
+    assert lookup_merchant_cache(loaded, "JENN GORDON", "expense")["category"] == "Misc Expenses: Misc Expenses"
+    assert lookup_merchant_cache(loaded, "JENN GORDON", "credit")["category"] == "Kids: Babysitter & Daycare"
+    assert lookup_merchant_cache(loaded, "LEGACY STORE", "expense")["category"] == "Food & Dining: Groceries"
+
+    tx_df = pl.DataFrame({
+        "Date": [datetime.date(2026, 7, 1), datetime.date(2026, 7, 2), datetime.date(2026, 7, 3)],
+        "Transaction Details": ["Jenn gordon", "Jenn gordon", "LEGACY STORE"],
+        "Amount": [-100.0, 50.0, -20.0],
+        "Account": ["wealthsimple_activities", "wealthsimple_activities", "rogers_cc"],
+    })
+    mock_client = MagicMock()
+    monkeypatch.setattr("src.etl.genai.Client", lambda **kwargs: mock_client)
+    mapping = call_gemini_categorization(["Jenn gordon", "LEGACY STORE"], ref_dir, transactions_df=tx_df)
+    mock_client.models.generate_content.assert_not_called()
+
+    out = format_output(tx_df, mapping)
+    assert out.filter(pl.col("Amount") == 100.0)["Category"][0] == "Misc Expenses: Misc Expenses"
+    assert out.filter(pl.col("Amount") == -50.0)["Category"][0] == "Kids: Babysitter & Daycare"
+    assert out.filter(pl.col("Amount") == 20.0)["Category"][0] == "Food & Dining: Groceries"
+
+
+def test_deterministic_fast_path_rules_and_locked_cache(mock_data_dir, monkeypatch):
+    import datetime
+    from unittest.mock import MagicMock
+    from src.etl import (
+        parse_deterministic_rules,
+        validate_deterministic_rules,
+        match_deterministic_rule,
+        call_gemini_categorization,
+        check_and_update_keywords_hash,
+    )
+
+    allowed = ["Bills & Utilities: Internet", "Food & Dining: Fast Food", "Financial: Financial"]
+    hints = [
+        "CONTAINS: BELL CANADA => Bills & Utilities: Internet",
+        "EXACT: TRANSFER OUT => Financial: Financial | SIGN: expense | FILTER: Internal Transfer",
+        "Natural language hint for Gemini",
+    ]
+    assert validate_deterministic_rules(hints, allowed_categories=allowed) == []
+    assert len(validate_deterministic_rules(["CONTAINS: X => Unknown Cat"], allowed_categories=allowed)) == 1
+    assert len(validate_deterministic_rules(["CONTAINS: X => Bills & Utilities: Internet | SIGN: invalid"], allowed_categories=allowed)) == 1
+
+    det_rules, llm_hints = parse_deterministic_rules(hints, allowed_categories=allowed)
+    assert len(det_rules) == 2
+    assert llm_hints == ["Natural language hint for Gemini"]
+    assert match_deterministic_rule("BELL CANADA #123", "expense", det_rules)["category"] == "Bills & Utilities: Internet"
+    assert match_deterministic_rule("TRANSFER OUT", "expense", det_rules)["suggested_filter"] == "Yes"
+    assert match_deterministic_rule("TRANSFER OUT", "credit", det_rules) is None
+
+    # Locked cache entries survive hash invalidation; unlocked are evicted
+    ref_dir = mock_data_dir["reference_dir"]
+    cache_path = os.path.join(ref_dir, "merchant_cache.json")
+    with open(cache_path, "w", encoding="utf-8") as f:
+        json.dump({
+            "LOCKED||expense": {"category": "Food & Dining: Fast Food", "locked": True, "source": "manual"},
+            "UNLOCKED||expense": {"category": "Food & Dining: Fast Food", "locked": False, "source": "llm"},
+        }, f)
+    check_and_update_keywords_hash(ref_dir, personal_keywords=["v1"])
+    assert check_and_update_keywords_hash(ref_dir, personal_keywords=["v2"]) is True
+    with open(cache_path, "r", encoding="utf-8") as f:
+        remaining = json.load(f)
+    assert "LOCKED||expense" in remaining
+    assert "UNLOCKED||expense" not in remaining
+
+    # Deterministic rule bypasses Gemini call entirely
+    tx_df = pl.DataFrame({
+        "Date": [datetime.date(2026, 7, 1)],
+        "Transaction Details": ["BELL CANADA"],
+        "Amount": [-95.0],
+        "Account": ["rogers_cc"],
+    })
+    mock_client = MagicMock()
+    monkeypatch.setattr("src.etl.genai.Client", lambda **kwargs: mock_client)
+    res = call_gemini_categorization(["BELL CANADA"], ref_dir, category_hints=hints, transactions_df=tx_df)
+    mock_client.models.generate_content.assert_not_called()
+    assert res[("BELL CANADA", "expense")]["category"] == "Bills & Utilities: Internet"
+
+
+def test_sync_cache_from_register_and_account_coverage(tmp_path):
+    import datetime
+    from src.etl import sync_cache_from_register, compute_account_coverage, make_merchant_cache_key
+
+    ref_dir = tmp_path / "reference"
+    ref_dir.mkdir()
+    (ref_dir / "Jenn Mike Finance Tracker - Categories.csv").write_text(
+        "Category,Jenn Mike Category,Full Category\n"
+        "Groceries,Food & Dining,Food & Dining: Groceries\n"
+        "Restaurants,Food & Dining,Food & Dining: Restaurants\n",
+        encoding="utf-8",
+    )
+    (ref_dir / "Jenn Mike Finance Tracker - Mike Transaction Register.csv").write_text(
+        "Date,Transaction Details,Amount,Category\n"
+        "2026-10-01,COSTCO WHOLESALE,120.00,Food & Dining: Groceries\n"
+        "2026-10-05,COSTCO WHOLESALE,100.00,Food & Dining: Restaurants\n"
+        "2026-10-06,MANUAL PIN,50.00,Food & Dining: Restaurants\n",
+        encoding="utf-8",
+    )
+    costco_key = make_merchant_cache_key("COSTCO WHOLESALE", "expense")
+    manual_key = make_merchant_cache_key("MANUAL PIN", "expense")
+    (ref_dir / "merchant_cache.json").write_text(json.dumps({
+        costco_key: {"category": "Food & Dining: Groceries", "locked": False, "source": "llm"},
+        manual_key: {"category": "Food & Dining: Groceries", "locked": True, "source": "manual"},
+    }), encoding="utf-8")
+
+    dry = sync_cache_from_register(str(ref_dir), apply=False)
+    assert dry["drift_count"] == 1
+    assert dry["updated_count"] == 0
+
+    applied = sync_cache_from_register(str(ref_dir), apply=True)
+    assert applied["updated_count"] == 1
+    updated_cache = json.loads((ref_dir / "merchant_cache.json").read_text(encoding="utf-8"))
+    assert updated_cache[costco_key]["category"] == "Food & Dining: Restaurants"
+    assert updated_cache[costco_key]["locked"] is True
+    assert updated_cache[costco_key]["source"] == "register"
+    # Manual locked entry was not overwritten
+    assert updated_cache[manual_key]["category"] == "Food & Dining: Groceries"
+
+    # Account coverage detects missing and stale accounts
+    df = pl.DataFrame({
+        "Date": [datetime.date(2026, 10, 30), datetime.date(2026, 9, 1)],
+        "Account": ["rogers_cc", "cibc"],
+    })
+    cov = compute_account_coverage(df, stale_days=14)
+    assert "simplii" in cov["missing_accounts"]
+    assert "cibc" in cov["stale_accounts"]
+    assert cov["reference_date"] == "2026-10-30"
+
 
 
 

@@ -206,12 +206,30 @@ def test_auto_routing_all_nine_supported_csv_schemas(tmp_path: Path):
 
 # 2. Invalid & Malicious Upload Rejection
 def test_invalid_and_malicious_uploads_rejected(tmp_path: Path):
+    import io
+    import zipfile
+
     server, thread = _start_server(tmp_path)
     try:
         cookie_pair, csrf_token = _bootstrap_session(server)
 
-        # .zip archive rejected with unzip guidance
+        # Corrupt .zip archive rejected with unzip guidance
         status, data = _upload(server, cookie_pair, csrf_token, "amazon_export.zip", b"PK\x03\x04dummy")
+        assert status == 422
+        assert "unzip" in data["error"].lower()
+
+        # Zip-slip traversal member rejected
+        slip_buf = io.BytesIO()
+        with zipfile.ZipFile(slip_buf, "w") as zf:
+            zf.writestr("../Order History.csv", ORDER_HISTORY_CSV)
+        status, data = _upload(server, cookie_pair, csrf_token, "evil_slip.zip", slip_buf.getvalue())
+        assert status == 422
+
+        # Empty/non-Amazon zip rejected
+        non_amzn_buf = io.BytesIO()
+        with zipfile.ZipFile(non_amzn_buf, "w") as zf:
+            zf.writestr("notes.txt", b"hello")
+        status, data = _upload(server, cookie_pair, csrf_token, "other.zip", non_amzn_buf.getvalue())
         assert status == 422
         assert "unzip" in data["error"].lower()
 
@@ -739,3 +757,140 @@ def test_workflow_guide_tab_content_and_safe_links(tmp_path: Path):
             assert required_snippet in html, f"Missing Workflow & Guide snippet: {required_snippet!r}"
     finally:
         _stop_server(server, thread)
+
+
+def test_amazon_zip_intake_review_workbench_archive_and_diff(tmp_path: Path):
+    import io
+    import zipfile
+
+    server, thread = _start_server(tmp_path)
+    try:
+        cookie_pair, csrf_token = _bootstrap_session(server)
+        auth_get = {"Cookie": cookie_pair}
+        auth_mut = {
+            "Cookie": cookie_pair,
+            "Origin": f"http://127.0.0.1:{server.server_port}",
+            "X-CSRF-Token": csrf_token,
+            "Content-Type": "application/json",
+        }
+
+        # Valid Amazon .zip archive intake + 409 overwrite + backup
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w") as zf:
+            zf.writestr("Retail.OrderHistory.1/Order History.csv", ORDER_HISTORY_CSV)
+            zf.writestr("Retail.OrderHistory.1/Refund Details.csv", REFUND_DETAILS_CSV)
+            zf.writestr("__MACOSX/._Order History.csv", b"junk")
+
+        status, res = _upload(server, cookie_pair, csrf_token, "YourOrders.zip", zip_buf.getvalue())
+        assert status == 200
+        assert res["is_zip"] is True
+        assert (tmp_path / "data" / "reference" / "Order History.csv").is_file()
+        assert (tmp_path / "data" / "reference" / "Refund Details.csv").is_file()
+
+        status, conflict = _upload(server, cookie_pair, csrf_token, "YourOrders.zip", zip_buf.getvalue())
+        assert status == 409
+        assert "Order History.csv" in conflict["existing_files"]
+
+        status, replaced = _upload(
+            server, cookie_pair, csrf_token, "YourOrders.zip", zip_buf.getvalue(), allow_overwrite=True
+        )
+        assert status == 200
+        assert replaced["overwritten"] is True
+        assert len(list((tmp_path / "data" / "reference" / "archive").glob("*.csv"))) == 2
+
+        # Upload Categories + raw CSV and check account_coverage in inventory
+        _upload(server, cookie_pair, csrf_token, "Categories.csv", CATEGORIES_CSV)
+        _upload(server, cookie_pair, csrf_token, "rogers_transactions.csv", ROGERS_CSV)
+        status, _, inv_body = _raw_request(server.server_port, "GET", "/api/files/inventory", headers=auth_get)
+        assert status == 200
+        inv = json.loads(inv_body.decode("utf-8"))
+        assert "account_coverage" in inv
+        assert "simplii" in inv["account_coverage"]["missing_accounts"]
+
+        # Manual raw archive endpoint
+        status, _, arch_body = _raw_request(
+            server.server_port,
+            "POST",
+            "/api/files/raw/archive",
+            headers=auth_mut,
+            body=json.dumps({"filenames": ["rogers_transactions.csv"]}).encode("utf-8"),
+        )
+        assert status == 200
+        arch = json.loads(arch_body.decode("utf-8"))
+        assert arch["archived"] == ["rogers_transactions.csv"]
+        assert not (tmp_path / "data" / "raw" / "rogers_transactions.csv").exists()
+
+        # Pre-paste Review Workbench GET / PUT (with pin_to_cache) + exclude_filtered clipboard
+        proc_dir = tmp_path / "data" / "processed"
+        proc_dir.mkdir(parents=True, exist_ok=True)
+        header = ",".join(EXPECTED_LEDGER_COLUMNS)
+        csv_v1 = (
+            f"{header}\n"
+            ',2026-10-01,WALMART SUPERCENTER,45.67,Food & Dining: Groceries,rogers_cc,,,Ok,ambiguous,No,,\n'
+            ',2026-10-02,ART SHOP,19.99,Food & Dining: Groceries,rogers_cc,,,Ok,,Yes,Art supplies,\n'
+        )
+        csv_v2 = (
+            f"{header}\n"
+            ',2026-10-01,WALMART SUPERCENTER,45.67,Food & Dining: Fast Food,rogers_cc,,,Ok,ambiguous,No,,\n'
+            ',2026-10-02,ART SHOP,19.99,Food & Dining: Groceries,rogers_cc,,,Ok,,Yes,Art supplies,\n'
+        )
+        (proc_dir / "consolidated_ledger_20261001_100000_aaaa1111.csv").write_text(csv_v1, encoding="utf-8")
+        (proc_dir / "consolidated_ledger_20261002_100000_bbbb2222.csv").write_text(csv_v2, encoding="utf-8")
+        (proc_dir / "consolidated_ledger_latest.csv").write_text(csv_v2, encoding="utf-8")
+        (proc_dir / "run_manifest.jsonl").write_text(
+            json.dumps({"timestamp": "20261002_100000", "total_output_rows": 2, "cache_hits": 1, "cache_misses": 1, "validation_passed": True, "output_filename": "consolidated_ledger_20261002_100000_bbbb2222.csv"}) + "\n",
+            encoding="utf-8",
+        )
+
+        status, _, rev_body = _raw_request(server.server_port, "GET", "/api/output/latest", headers=auth_get)
+        assert status == 200
+        rev = json.loads(rev_body.decode("utf-8"))
+        assert rev["summary"]["total"] == 2
+        assert rev["summary"]["flagged"] == 1
+        assert rev["summary"]["soft_filtered"] == 1
+
+        status, _, upd_body = _raw_request(
+            server.server_port,
+            "PUT",
+            "/api/output/latest",
+            headers=auth_mut,
+            body=json.dumps({
+                "updates": [{"row_idx": 0, "Category": "Food & Dining: Groceries", "Suggested Filter": "No"}],
+                "pin_to_cache": True,
+            }).encode("utf-8"),
+        )
+        assert status == 200
+        upd = json.loads(upd_body.decode("utf-8"))
+        assert upd["updated_count"] == 1
+        assert upd["pinned_count"] == 1
+        cache_data = json.loads((tmp_path / "data" / "reference" / "merchant_cache.json").read_text(encoding="utf-8"))
+        assert cache_data["WALMART SUPERCENTER||expense"]["locked"] is True
+
+        # Clipboard exclude_filtered=True copies header + 1 unfiltered row
+        with patch("src.ui.files.subprocess.run") as mock_pbcopy:
+            status, _, clip_body = _raw_request(
+                server.server_port,
+                "POST",
+                "/api/actions/clipboard",
+                headers=auth_mut,
+                body=json.dumps({"exclude_filtered": True}).encode("utf-8"),
+            )
+            assert status == 200
+            clip = json.loads(clip_body.decode("utf-8"))
+            assert clip["copied_rows"] == 1
+            tsv_lines = mock_pbcopy.call_args.kwargs["input"].decode("utf-8").strip("\r\n").split("\n")
+            assert len(tsv_lines) == 2
+
+        # Run history and diff endpoints
+        status, _, hist_body = _raw_request(server.server_port, "GET", "/api/runs/history", headers=auth_get)
+        assert status == 200
+        assert json.loads(hist_body.decode("utf-8"))["total_runs"] == 1
+
+        status, _, diff_body = _raw_request(server.server_port, "GET", "/api/runs/diff", headers=auth_get)
+        assert status == 200
+        diff = json.loads(diff_body.decode("utf-8"))
+        assert diff["available"] is True
+        assert diff["category_changes_count"] == 1
+    finally:
+        _stop_server(server, thread)
+

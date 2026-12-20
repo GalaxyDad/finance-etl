@@ -384,8 +384,25 @@ def test_safe_path_policy_confinement_and_atomic_writes(tmp_path: Path):
         policy.atomic_write_new_bytes(new_raw, b"Date,Amount\n2026-10-02,99.99\n")
     assert new_raw.read_bytes() == b"Date,Amount\n2026-10-01,10.00\n"
     assert list(new_raw.parent.glob(".tmp_*")) == []
+    # Verify atomic_write_new_bytes rejects processed target
     with pytest.raises(SecurityViolationError):
         policy.atomic_write_new_bytes(processed_target, b"a,b\n1,2\n")
+
+    # Verify narrowly scoped atomic_write_latest_ledger succeeds strictly on consolidated_ledger_latest.csv
+    latest_written = policy.atomic_write_latest_ledger(b"a,b\n1,2\n")
+    assert latest_written == processed_target
+    assert latest_written.read_bytes() == b"a,b\n1,2\n"
+    assert list(latest_written.parent.glob(".tmp_*")) == []
+
+    # Verify archive_raw_csv moves file safely and rejects traversal/invalid batch names
+    archived_dest = policy.archive_raw_csv("new_upload.csv", "manual_20261219_120000")
+    assert archived_dest == (tmp_path / "data" / "raw" / "archive" / "manual_20261219_120000" / "new_upload.csv").resolve()
+    assert archived_dest.is_file()
+    assert not new_raw.exists()
+    with pytest.raises(SecurityViolationError):
+        policy.archive_raw_csv("../.env", "manual_test")
+    with pytest.raises(SecurityViolationError):
+        policy.archive_raw_csv("missing.csv", "../escape")
 
 
 # 8. Shutdown & Idle Reaper

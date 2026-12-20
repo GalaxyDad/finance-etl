@@ -18,6 +18,12 @@ from src.etl import (
     load_allowed_categories,
     filter_since_last_register,
     get_last_parse_report,
+    compute_account_coverage,
+    parse_deterministic_rules,
+    match_deterministic_rule,
+    lookup_merchant_cache,
+    make_merchant_cache_key,
+    sync_cache_from_register,
     _ci_glob
 )
 from src.amazon import AmazonProcessor
@@ -124,6 +130,18 @@ def run_preflight_checks(raw_dir: str, reference_dir: str, raw_df: pl.DataFrame,
 
     if max_reg_date is not None:
         logger.info(f"[PRE-FLIGHT] Last reconciled date in Mike Transaction Register: {max_reg_date}")
+
+    cov_report = compute_account_coverage(raw_df, max_reg_date=str(max_reg_date) if max_reg_date is not None else None)
+    if cov_report["missing_accounts"]:
+        logger.warning(
+            f"[PRE-FLIGHT] [!] Account coverage alert — missing account(s): {', '.join(cov_report['missing_accounts'])}"
+        )
+    for acc_info in cov_report["accounts"]:
+        if acc_info["status"] == "stale":
+            logger.warning(
+                f"[PRE-FLIGHT] [!] Account coverage alert — {acc_info['account']} is stale: {acc_info['note']}"
+            )
+    if max_reg_date is not None:
         return str(max_reg_date)
     return None
 
@@ -135,11 +153,16 @@ def copy_to_macos_clipboard(output_df: pl.DataFrame, logger: logging.Logger):
     except Exception as e:
         logger.warning(f"Could not copy output to clipboard via pbcopy: {e}")
 
-def log_review_digest(output_df: pl.DataFrame, logger: logging.Logger):
+def log_review_digest(output_df: pl.DataFrame, logger: logging.Logger, amazon_diagnostics: list[dict] | None = None):
     """Log an actionable pre-paste digest highlighting unexpanded Amazon rows, uncertain flags, and top soft-filtered expenses."""
     if len(output_df) == 0:
         return
     logger.info("=== PRE-PASTE REVIEW DIGEST ===")
+    diag_lookup = {}
+    for d in (amazon_diagnostics or []):
+        key = (d.get("date", ""), round(abs(float(d.get("amount", 0.0))), 2), d.get("account", ""))
+        diag_lookup[key] = d.get("reason", "")
+
     unexpanded_amzn = output_df.filter(
         pl.col("Transaction Details").fill_null("").str.to_lowercase().str.contains("amzn|amazon")
         & ~pl.col("Transaction Details").fill_null("").str.to_lowercase().str.contains("prime member|kindle")
@@ -147,7 +170,10 @@ def log_review_digest(output_df: pl.DataFrame, logger: logging.Logger):
     if len(unexpanded_amzn) > 0:
         logger.warning(f"  [!] {len(unexpanded_amzn)} unexpanded Amazon charge(s) (Order History.csv may need refreshing):")
         for r in unexpanded_amzn.head(10).iter_rows(named=True):
-            logger.warning(f"      {r['Date']} | ${r['Amount']:.2f} | {r['Transaction Details']} ({r['Account']})")
+            diag_key = (str(r["Date"]), round(abs(float(r["Amount"] or 0.0)), 2), r["Account"])
+            reason = diag_lookup.get(diag_key, "")
+            suffix = f" — {reason}" if reason else ""
+            logger.warning(f"      {r['Date']} | ${r['Amount']:.2f} | {r['Transaction Details']} ({r['Account']}){suffix}")
     else:
         logger.info("  [OK] All non-subscription Amazon charges expanded cleanly.")
 
@@ -180,6 +206,7 @@ def main():
     parser.add_argument("--no-clipboard", action="store_true", help="Skip copying TSV output to the system clipboard")
     parser.add_argument("--archive-raw", action="store_true", help="Move processed CSVs from data/raw/ into data/raw/archive/<timestamp>/ after a successful run")
     parser.add_argument("--abort-on-validation-failure", action="store_true", help="Abort export if pipeline validation fails")
+    parser.add_argument("--sync-cache-from-register", action="store_true", help="Sync merchant_cache.json with latest categories from Mike Transaction Register.csv as locked entries")
     args = parser.parse_args()
 
     logger = setup_logger()
@@ -277,6 +304,13 @@ def main():
     )
     logger.info(f"Loaded {len(category_hints)} category hint(s).")
     
+    if args.sync_cache_from_register:
+        sync_res = sync_cache_from_register(reference_dir, apply=not args.dry_run)
+        if args.dry_run:
+            logger.info(f"[DRY-RUN] Register-to-cache drift detected: {sync_res['drift_count']} merchant(s).")
+        else:
+            logger.info(f"Synced {sync_res['updated_count']} merchant cache entry(ies) from register ({sync_res['drift_count']} drift detected).")
+
     if args.dry_run:
         logger.info(f"[DRY-RUN] Found {len(unique_merchants)} unique merchants. Skipping Gemini API call and export.")
         logger.info(f"[DRY-RUN] Total rows extracted: {len(df)}")
@@ -286,27 +320,52 @@ def main():
         for row in account_counts.iter_rows(named=True):
             logger.info(f"[DRY-RUN]   {row['Account']}: {row['count']} rows")
             
-        # Calculate actual API calls needed
-        normalized_merchants = {normalize_merchant_name(m) for m in unique_merchants}
-        
-        merchant_cache = load_merchant_cache(reference_dir)
-        cached_count = sum(1 for nm in normalized_merchants if nm in merchant_cache)
-                
-        uncached_count = len(normalized_merchants) - cached_count
+        # Calculate actual API calls needed (deterministic rules + direction-aware cache)
+        allowed_cats = load_allowed_categories(reference_dir)
+        det_rules, _ = parse_deterministic_rules(category_hints, allowed_categories=allowed_cats or None)
+        merchant_cache = load_merchant_cache(reference_dir, allowed_categories=allowed_cats or None)
+
+        pairs_df = (
+            df.with_columns(
+                pl.col("Transaction Details").fill_null("").alias("_orig"),
+                pl.when(pl.col("Amount") < 0).then(pl.lit("expense")).otherwise(pl.lit("credit")).alias("_dir"),
+            )
+            .select(["_orig", "_dir"])
+            .unique()
+        )
+        normalized_keys = set()
+        det_hits = 0
+        cached_count = 0
+        uncached_keys = set()
+        for row in pairs_df.iter_rows(named=True):
+            orig = row["_orig"]
+            direction = row["_dir"]
+            norm = normalize_merchant_name(orig)
+            comp_key = make_merchant_cache_key(norm, direction)
+            normalized_keys.add(comp_key)
+            if match_deterministic_rule(orig, direction, det_rules) is not None:
+                det_hits += 1
+            elif lookup_merchant_cache(merchant_cache, norm, direction) is not None:
+                cached_count += 1
+            else:
+                uncached_keys.add(comp_key)
+
+        uncached_count = len(uncached_keys)
         logger.info(f"[DRY-RUN] Merchant Cache Breakdown:")
         logger.info(f"[DRY-RUN]   Raw Unique Merchants: {len(unique_merchants)}")
-        logger.info(f"[DRY-RUN]   Normalized Unique Merchants: {len(normalized_merchants)}")
+        logger.info(f"[DRY-RUN]   Normalized Direction-Aware Keys: {len(normalized_keys)}")
+        logger.info(f"[DRY-RUN]   Deterministic Rule Hits: {det_hits}")
         logger.info(f"[DRY-RUN]   Merchants in Cache: {cached_count}")
         logger.info(f"[DRY-RUN]   API Calls Needed: {uncached_count}")
         logger.info(f"[DRY-RUN] Configuration:")
         logger.info(f"[DRY-RUN]   Personal Keywords: {len(personal_keywords)}")
         logger.info(f"[DRY-RUN]   Exclusion Keywords: {len(exclusion_keywords)}")
-        logger.info(f"[DRY-RUN]   Category Hints: {len(category_hints)}")
+        logger.info(f"[DRY-RUN]   Category Hints: {len(category_hints)} ({len(det_rules)} deterministic)")
 
         progress.stage(
             "categorize",
             "skipped",
-            f"Dry-run: {uncached_count} API call(s) needed",
+            f"Dry-run: {uncached_count} API call(s) needed ({det_hits} rule hits)",
             uncached_count=uncached_count,
         )
         progress.stage("validate", "skipped", "Skipped in dry-run")
@@ -370,10 +429,21 @@ def main():
 
     progress.stage("export", "running", "Writing consolidated ledger and manifest")
             
-    # Calculate Cache Hit Rate
-    normalized_merchants = {normalize_merchant_name(m) for m in unique_merchants}
+    # Calculate Cache Hit Rate (direction-aware with legacy fallback)
     merchant_cache = load_merchant_cache(reference_dir)
-    cached_count = sum(1 for nm in normalized_merchants if nm in merchant_cache)
+    post_pairs = (
+        df.with_columns(
+            pl.col("Transaction Details").fill_null("").map_elements(normalize_merchant_name, return_dtype=pl.Utf8).alias("_norm"),
+            pl.when(pl.col("Amount") < 0).then(pl.lit("expense")).otherwise(pl.lit("credit")).alias("_dir"),
+        )
+        .select(["_norm", "_dir"])
+        .unique()
+    )
+    normalized_merchants = {make_merchant_cache_key(r["_norm"], r["_dir"]) for r in post_pairs.iter_rows(named=True)}
+    cached_count = sum(
+        1 for r in post_pairs.iter_rows(named=True)
+        if lookup_merchant_cache(merchant_cache, r["_norm"], r["_dir"]) is not None
+    )
             
     # Calculate summary metrics from output_df
     # output_df['Date'] is likely string "YYYY-MM-DD" per schema, but could be Date type. 
@@ -402,7 +472,7 @@ def main():
         logger.info(f"  {row['Account']}: {row['count']} rows, Net Total: ${row['total']:.2f}")
     logger.info("========================")
     
-    log_review_digest(output_df, logger)
+    log_review_digest(output_df, logger, amazon_diagnostics=amazon_processor.get_unmatched_diagnostics())
         
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     unique_id = uuid.uuid4().hex[:8]
