@@ -460,7 +460,7 @@
                   <li><code>Order History.csv</code>, <code>Refund Details.csv</code>, <code>Jenn Mike Finance Tracker - Categories.csv</code>, and <code>Jenn Mike Finance Tracker - Mike Transaction Register.csv</code> -&gt; <code>data/reference/</code>.</li>
                 </ul>
               </li>
-              <li>If a target filename already exists, an overwrite confirmation dialog (<strong>Replace File</strong> vs <strong>Skip</strong>) displays existing size and timestamp before atomically replacing.</li>
+              <li>If a raw bank CSV filename already exists in <code>data/raw/</code>, it is automatically date-and-time stamped (<code>&lt;name&gt;_YYYYMMDD_HHMMSS.csv</code>) so existing files are never overwritten. For canonical reference CSVs in <code>data/reference/</code>, an overwrite confirmation dialog (<strong>Replace File</strong> vs <strong>Skip</strong>) displays existing size and timestamp before atomically replacing; replacing Amazon's <code>Order History.csv</code> or <code>Refund Details.csv</code> automatically backs up the previous file to <code>data/reference/archive/</code> (keeping the last 3 backups per file).</li>
               <li>Verify in the <strong>Staged Raw Bank CSVs</strong> and <strong>Reference Datasets</strong> tables that all files are recognized and date coverage matches expectations.</li>
             </ol>
           </article>
@@ -517,8 +517,8 @@
             (<code>Extract &amp; Parse</code> -&gt; <code>Filter &amp; Amazon</code> -&gt; <code>Categorize (Gemini)</code> in 50-merchant batches with incremental cache saves and automatic model fallback -&gt; <code>Validate</code> -&gt; <code>Export &amp; Clipboard</code>). Inspect the <strong>Post-Run Summary</strong> and <strong>Pre-Paste Review Digest</strong> for unexpanded Amazon charges, Gemini flags, and top soft-filtered expenses (<code>&gt;= $25</code>).
           </li>
           <li>
-            <strong>Paste Headerless 13-Column TSV into Google Sheets:</strong> Every full run writes
-            <code>data/processed/consolidated_ledger_&lt;timestamp&gt;_&lt;id&gt;.csv</code>, updates <code>consolidated_ledger_latest.csv</code> (retaining the last 3 runs by default via <code>--keep-last</code>), and copies headerless 13-column TSV rows to your macOS clipboard via <code>pbcopy</code> (unless <code>--no-clipboard</code> is checked). You can re-copy anytime with <strong>Copy Latest Output to Clipboard</strong> in the top bar, then press <code>Cmd+V</code> into the <strong>Jenn Mike Finance Tracker</strong> Google Sheet.
+            <strong>Paste 13-Column TSV (With Header Row) into Google Sheets:</strong> Every full run writes
+            <code>data/processed/consolidated_ledger_&lt;timestamp&gt;_&lt;id&gt;.csv</code>, updates <code>consolidated_ledger_latest.csv</code> (retaining the last 3 runs by default via <code>--keep-last</code>), and copies 13-column TSV rows (with a header row) to your macOS clipboard via <code>pbcopy</code> (unless <code>--no-clipboard</code> is checked). You can re-copy anytime with <strong>Copy Latest Output to Clipboard</strong> in the top bar, then press <code>Cmd+V</code> into the <strong>Jenn Mike Finance Tracker</strong> Google Sheet.
           </li>
           <li>
             <strong>Review Flags &amp; Soft Filters in the Sheet:</strong>
@@ -533,7 +533,7 @@
         </ol>
 
         <div class="guide-callout guide-callout-info">
-          <strong>Strict 13-Column Output Schema (Headerless TSV Order):</strong>
+          <strong>Strict 13-Column Output Schema (TSV Column Order):</strong>
           <ol class="guide-schema-list">
             <li><code>Year Month</code> (Blank)</li>
             <li><code>Date</code> (<code>YYYY-MM-DD</code>)</li>

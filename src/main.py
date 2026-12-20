@@ -129,9 +129,9 @@ def run_preflight_checks(raw_dir: str, reference_dir: str, raw_df: pl.DataFrame,
 
 def copy_to_macos_clipboard(output_df: pl.DataFrame, logger: logging.Logger):
     try:
-        tsv_bytes = output_df.write_csv(include_header=False, separator="\t").encode("utf-8")
+        tsv_bytes = output_df.write_csv(include_header=True, separator="\t").encode("utf-8")
         subprocess.run(["pbcopy"], input=tsv_bytes, check=True)
-        logger.info("Copied headerless TSV output to system clipboard (ready to paste into Google Sheets).")
+        logger.info("Copied TSV output with header row to system clipboard (ready to paste into Google Sheets).")
     except Exception as e:
         logger.warning(f"Could not copy output to clipboard via pbcopy: {e}")
 
@@ -177,7 +177,7 @@ def main():
     parser.add_argument("--date-to", type=str, help="Filter transactions up to this date (YYYY-MM-DD)")
     parser.add_argument("--since-last-register", action="store_true", help="Automatically filter transactions after the latest date in Mike Transaction Register.csv")
     parser.add_argument("--lookback-days", type=int, default=0, help="Settlement lookback days prior to max register date when using --since-last-register (anti-joined against register)")
-    parser.add_argument("--no-clipboard", action="store_true", help="Skip copying headerless TSV output to the system clipboard")
+    parser.add_argument("--no-clipboard", action="store_true", help="Skip copying TSV output to the system clipboard")
     parser.add_argument("--archive-raw", action="store_true", help="Move processed CSVs from data/raw/ into data/raw/archive/<timestamp>/ after a successful run")
     parser.add_argument("--abort-on-validation-failure", action="store_true", help="Abort export if pipeline validation fails")
     args = parser.parse_args()

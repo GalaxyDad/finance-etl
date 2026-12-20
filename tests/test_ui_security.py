@@ -331,6 +331,13 @@ def test_safe_path_policy_confinement_and_atomic_writes(tmp_path: Path):
         with pytest.raises(SecurityViolationError):
             policy.resolve_reference_csv(bad_ref)
 
+    # Reference archive backups: confined to data/reference/archive/*.csv
+    archive_target = policy.resolve_reference_archive_csv("Order History_20261214_212700.csv")
+    assert archive_target == (tmp_path / "data" / "reference" / "archive" / "Order History_20261214_212700.csv").resolve()
+    for bad_archive in ("../Order History.csv", "sub/backup.csv", ".hidden.csv", "backup.txt"):
+        with pytest.raises(SecurityViolationError):
+            policy.resolve_reference_archive_csv(bad_archive)
+
     # Rule files: only allowlisted rule IDs
     for rule_id, filename in RULE_FILES.items():
         assert policy.resolve_rule_file(rule_id) == (tmp_path / "data" / "reference" / filename).resolve()
@@ -368,6 +375,17 @@ def test_safe_path_policy_confinement_and_atomic_writes(tmp_path: Path):
     assert hint_path.read_text(encoding="utf-8") == "# Hints\nCafé -> Coffee\n"
     leftover_tmps = list(hint_path.parent.glob(".tmp_*"))
     assert leftover_tmps == []
+
+    # Verify atomic_write_new_bytes creates new files without clobbering existing files
+    new_raw = policy.resolve_raw_csv("new_upload.csv")
+    policy.atomic_write_new_bytes(new_raw, b"Date,Amount\n2026-10-01,10.00\n")
+    assert new_raw.read_bytes() == b"Date,Amount\n2026-10-01,10.00\n"
+    with pytest.raises(FileExistsError):
+        policy.atomic_write_new_bytes(new_raw, b"Date,Amount\n2026-10-02,99.99\n")
+    assert new_raw.read_bytes() == b"Date,Amount\n2026-10-01,10.00\n"
+    assert list(new_raw.parent.glob(".tmp_*")) == []
+    with pytest.raises(SecurityViolationError):
+        policy.atomic_write_new_bytes(processed_target, b"a,b\n1,2\n")
 
 
 # 8. Shutdown & Idle Reaper

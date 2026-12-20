@@ -104,7 +104,7 @@
           showToast(data.error || "Failed to copy output to clipboard.", true);
           return;
         }
-        showToast(`Copied ${data.copied_rows} rows from ${data.filename} to clipboard.`);
+        showToast(`Copied ${data.copied_rows} rows (with header) from ${data.filename} to clipboard.`);
       } catch (err) {
         showToast(`Clipboard copy failed: ${err.message}`, true);
       }
@@ -575,12 +575,22 @@
     }
 
     const destPrefix = data.category === "raw" ? "data/raw/" : "data/reference/";
-    const actionLabel = data.overwritten ? "Replaced" : "Saved";
+    let actionLabel = "Saved";
+    let detailText = `Routed to ${destPrefix}${data.target_filename} (${formatBytes(data.size_bytes)})`;
+    if (data.renamed) {
+      actionLabel = "Timestamped & Saved";
+      detailText = `Filename already existed; saved as ${destPrefix}${data.target_filename} (${formatBytes(data.size_bytes)})`;
+    } else if (data.overwritten) {
+      actionLabel = "Replaced";
+      if (data.backup_filename) {
+        detailText += ` · Previous version backed up to data/reference/archive/${data.backup_filename}`;
+      }
+    }
     appendUploadResult(
       file.name,
       `${data.detected_source} · ${actionLabel}`,
       "badge-ok",
-      `Routed to ${destPrefix}${data.target_filename} (${formatBytes(data.size_bytes)})`
+      detailText
     );
   }
 

@@ -7,7 +7,7 @@ This document defines the expected schema for all input (raw and reference) and 
 
 ## 1. Input Data (`data/raw/`)
 
-These are the raw bank statements parsed by the ETL. Files are matched first by filename pattern (`file_pattern`) and secondarily by CSV header-signature auto-detection (except headerless CIBC files).
+These are the raw bank statements parsed by the ETL. Files are matched first by filename pattern (`file_pattern`) and secondarily by CSV header-signature auto-detection (except headerless CIBC files). Duplicate raw CSV imports through the UI are automatically date-and-time stamped (`<stem>_YYYYMMDD_HHMMSS.csv`) while preserving filename prefixes so existing raw files are never overwritten.
 
 ### 1.1 Rogers Credit Card (`rogers_transactions*.csv`)
 * **Format**: CSV
@@ -73,7 +73,7 @@ These files provide taxonomy, historical context, and rules for LLM categorizati
   * `Amount`: Transaction amount.
   * `Note`: Optional vendor/context note (e.g., `"Amazon"` for expanded Amazon product rows).
 
-### 2.3 Amazon Orders (`Order History.csv`)
+### 2.3 Amazon Orders (`Order History.csv`, git-ignored)
 * **Format**: CSV
 * **Source**: Downloaded via Amazon.ca's "Request your information" data export (under "Your Orders"). See `README.md` for the step-by-step export process.
 * **Description**: Export of Amazon order history used for line-item expansion (matched within a `-3` to `+7` day window and up to `$0.05` tax-rounding tolerance with cent-exact residual adjustment).
@@ -85,7 +85,7 @@ These files provide taxonomy, historical context, and rules for LLM categorizati
   * `Product Name`: Name of the individual item.
   * `Original Quantity`: Number of items purchased.
 
-### 2.4 Amazon Refunds (`Refund Details.csv`)
+### 2.4 Amazon Refunds (`Refund Details.csv`, git-ignored)
 * **Format**: CSV
 * **Source**: Downloaded via Amazon.ca's "Request your information" data export (under "Your Orders"). See `README.md` for the step-by-step export process.
 * **Description**: Export of Amazon returns/refunds (automatically deduplicated on `Order ID`, `Refund Date`, and `Refund Amount`, and filtered for completed reversals).
@@ -103,11 +103,12 @@ These files provide taxonomy, historical context, and rules for LLM categorizati
 ### 2.6 Auxiliary Reference Cache & State Files
 * `merchant_cache.json` (git-ignored): Incremental JSON cache mapping normalized merchant names to Gemini categorization objects (`category`, `categorization_explanation`, `flag`, `suggested_filter`, `filter_reason`). Saved incrementally after each 50-merchant batch and automatically invalidated when active rules change.
 * `.keywords_hash` (git-ignored): SHA-256 digest of the sorted active lines across `personal_soft_filter_keywords.txt`, `personal_soft_filter_exclusions.txt`, and `category_hints.txt`, used to detect rule changes and trigger `merchant_cache.json` invalidation.
+* `archive/` (git-ignored): Timestamped backups (`Order History_YYYYMMDD_HHMMSS.csv`, `Refund Details_YYYYMMDD_HHMMSS.csv`) automatically created when replacing Amazon reference CSVs via the UI; retains the last 3 backups per file.
 
 ## 3. Output Data (`data/processed/`)
 
 ### 3.1 Consolidated Ledger (`consolidated_ledger_20*.csv` & `consolidated_ledger_latest.csv`)
-* **Format**: CSV (plus automatic headerless TSV copy to macOS clipboard via `pbcopy` unless `--no-clipboard` is passed).
+* **Format**: CSV (plus automatic TSV copy with header row to macOS clipboard via `pbcopy` unless `--no-clipboard` is passed).
 * **Description**: The final, categorized, and consolidated dataset designed for the Google Sheet register. Each run writes a uniquely timestamped file and updates `consolidated_ledger_latest.csv`.
 * **Strict Schema** (Must remain in this exact order):
   1. `Year Month`: (Always Blank).

@@ -854,6 +854,45 @@ def test_mark_paired_transfers_in_format_output():
     assert grocery_row["Suggested Filter"][0] == "No"
 
 
+def test_copy_to_macos_clipboard_includes_header_row():
+    import logging
+    from unittest.mock import patch
+    from src.main import copy_to_macos_clipboard
+    from src.ui.files import EXPECTED_LEDGER_COLUMNS
+
+    row_values = [
+        "",
+        "2026-10-01",
+        "WALMART SUPERCENTER",
+        45.67,
+        "Food & Dining: Groceries",
+        "rogers_cc",
+        "",
+        "",
+        "Grocery store",
+        "",
+        "No",
+        "",
+        "",
+    ]
+    df = pl.DataFrame({col: [val] for col, val in zip(EXPECTED_LEDGER_COLUMNS, row_values)})
+
+    with patch("src.main.subprocess.run") as mock_run:
+        copy_to_macos_clipboard(df, logging.getLogger(__name__))
+        mock_run.assert_called_once()
+        args, kwargs = mock_run.call_args
+        assert args[0] == ["pbcopy"]
+        assert kwargs["check"] is True
+        tsv_lines = kwargs["input"].decode("utf-8").strip("\r\n").split("\n")
+        assert len(tsv_lines) == 2
+        assert tsv_lines[0] == "\t".join(EXPECTED_LEDGER_COLUMNS)
+        cols = tsv_lines[1].split("\t")
+        assert len(cols) == 13
+        assert cols[1] == "2026-10-01"
+        assert cols[2] == "WALMART SUPERCENTER"
+        assert cols[3] == "45.67"
+
+
 
 
 

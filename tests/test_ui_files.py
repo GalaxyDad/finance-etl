@@ -1,5 +1,6 @@
 import http.client
 import json
+import re
 import threading
 from html.parser import HTMLParser
 from pathlib import Path
@@ -260,7 +261,7 @@ def test_overwrite_protection_and_confirmation(tmp_path: Path):
         target_file = tmp_path / "data" / "reference" / "Order History.csv"
         assert target_file.read_bytes() == ORDER_HISTORY_CSV
 
-        # With X-Allow-Overwrite: true -> 200 and atomically replaced
+        # With X-Allow-Overwrite: true -> 200, previous version backed up, and atomically replaced
         status, replaced = _upload(
             server,
             cookie_pair,
@@ -271,7 +272,155 @@ def test_overwrite_protection_and_confirmation(tmp_path: Path):
         )
         assert status == 200
         assert replaced["overwritten"] is True
+        assert replaced["backup_filename"] is not None
+        assert re.match(r"^Order History_\d{8}_\d{6}(_\d+)?\.csv$", replaced["backup_filename"])
+        backup_file = tmp_path / "data" / "reference" / "archive" / replaced["backup_filename"]
+        assert backup_file.read_bytes() == ORDER_HISTORY_CSV
         assert target_file.read_bytes() == updated_orders
+    finally:
+        _stop_server(server, thread)
+
+
+def test_amazon_reference_backup_keeps_last_three_per_file(tmp_path: Path):
+    server, thread = _start_server(tmp_path)
+    try:
+        cookie_pair, csrf_token = _bootstrap_session(server)
+        ref_dir = tmp_path / "data" / "reference"
+        archive_dir = ref_dir / "archive"
+
+        order_versions = [
+            (
+                "Order ID,Ship Date,Total Amount,Product Name,Original Quantity\n"
+                f"701-0000000-000000{i},2026-10-1{i}T10:00:00Z,{10 + i}.00,Order Item {i},1\n"
+            ).encode("utf-8")
+            for i in range(1, 6)
+        ]
+        refund_versions = [
+            (
+                "Order ID,Refund Date,Refund Amount,Reversal Status\n"
+                f"701-0000000-000000{i},2026-10-2{i}T10:00:00Z,{10 + i}.00,Completed\n"
+            ).encode("utf-8")
+            for i in range(1, 6)
+        ]
+
+        # Initial upload + 4 replacements for Order History.csv -> keeps last 3 backups (v2, v3, v4)
+        status, first_order = _upload(server, cookie_pair, csrf_token, "Order History.csv", order_versions[0])
+        assert status == 200 and first_order["backup_filename"] is None
+        for version in order_versions[1:]:
+            status, res = _upload(
+                server, cookie_pair, csrf_token, "Order History.csv", version, allow_overwrite=True
+            )
+            assert status == 200
+            assert res["overwritten"] is True
+            assert res["backup_filename"] is not None
+
+        # Initial upload + 4 replacements for Refund Details.csv -> keeps last 3 backups (r2, r3, r4)
+        status, first_refund = _upload(server, cookie_pair, csrf_token, "Refund Details.csv", refund_versions[0])
+        assert status == 200 and first_refund["backup_filename"] is None
+        for version in refund_versions[1:]:
+            status, res = _upload(
+                server, cookie_pair, csrf_token, "Refund Details.csv", version, allow_overwrite=True
+            )
+            assert status == 200
+            assert res["overwritten"] is True
+            assert res["backup_filename"] is not None
+
+        assert (ref_dir / "Order History.csv").read_bytes() == order_versions[4]
+        assert (ref_dir / "Refund Details.csv").read_bytes() == refund_versions[4]
+
+        order_backups = sorted(archive_dir.glob("Order History_*.csv"))
+        refund_backups = sorted(archive_dir.glob("Refund Details_*.csv"))
+        assert len(order_backups) == 3
+        assert len(refund_backups) == 3
+        assert {p.read_bytes() for p in order_backups} == set(order_versions[1:4])
+        assert {p.read_bytes() for p in refund_backups} == set(refund_versions[1:4])
+
+        # Non-Amazon reference file replacement does not create archive backups
+        status, _ = _upload(server, cookie_pair, csrf_token, "Categories.csv", CATEGORIES_CSV)
+        assert status == 200
+        status, cat_res = _upload(
+            server, cookie_pair, csrf_token, "Categories.csv", CATEGORIES_CSV, allow_overwrite=True
+        )
+        assert status == 200
+        assert cat_res["overwritten"] is True
+        assert cat_res["backup_filename"] is None
+        assert len(list(archive_dir.iterdir())) == 6
+    finally:
+        _stop_server(server, thread)
+
+
+def test_raw_upload_auto_timestamps_duplicate_filenames_without_overwriting(tmp_path: Path):
+    server, thread = _start_server(tmp_path)
+    try:
+        cookie_pair, csrf_token = _bootstrap_session(server)
+        raw_dir = tmp_path / "data" / "raw"
+
+        cibc_v1 = b"2026-10-01,STORE ONE,10.00,,5223********3915\n"
+        cibc_v2 = b"2026-10-02,STORE TWO,20.00,,5223********3915\n"
+        cibc_v3 = b"2026-10-03,STORE THREE,30.00,,5223********3915\n"
+        cibc_v4 = b"2026-10-04,STORE FOUR,40.00,,5223********3915\n"
+
+        # 1st upload uses exact filename
+        status1, data1 = _upload(server, cookie_pair, csrf_token, "cibc.csv", cibc_v1)
+        assert status1 == 200
+        assert data1["target_filename"] == "cibc.csv"
+        assert data1["renamed"] is False
+        assert data1["overwritten"] is False
+
+        # 2nd and 3rd uploads of same filename auto-timestamp without overwriting (even within same second)
+        status2, data2 = _upload(server, cookie_pair, csrf_token, "cibc.csv", cibc_v2)
+        status3, data3 = _upload(server, cookie_pair, csrf_token, "cibc.csv", cibc_v3)
+        # Even if X-Allow-Overwrite is passed, raw uploads never overwrite existing files
+        status4, data4 = _upload(server, cookie_pair, csrf_token, "cibc.csv", cibc_v4, allow_overwrite=True)
+
+        for status, data in ((status2, data2), (status3, data3), (status4, data4)):
+            assert status == 200
+            assert data["category"] == "raw"
+            assert data["original_target_filename"] == "cibc.csv"
+            assert data["renamed"] is True
+            assert data["overwritten"] is False
+            assert re.match(r"^cibc_\d{8}_\d{6}(_\d+)?\.csv$", data["target_filename"])
+
+        saved_cibc_names = [data1["target_filename"], data2["target_filename"], data3["target_filename"], data4["target_filename"]]
+        assert len(set(saved_cibc_names)) == 4
+        assert (raw_dir / "cibc.csv").read_bytes() == cibc_v1
+        assert (raw_dir / data2["target_filename"]).read_bytes() == cibc_v2
+        assert (raw_dir / data3["target_filename"]).read_bytes() == cibc_v3
+        assert (raw_dir / data4["target_filename"]).read_bytes() == cibc_v4
+
+        # Also verify Simplii and generic-named CIBC duplicates preserve parser prefixes
+        simplii_v2 = (
+            " Date, Transaction Details, Funds Out, Funds In \n"
+            "10/03/2026,COFFEE SHOP,5.50,\n"
+        ).encode("utf-8")
+        s1, d_s1 = _upload(server, cookie_pair, csrf_token, "SIMPLII.csv", SIMPLII_CSV)
+        s2, d_s2 = _upload(server, cookie_pair, csrf_token, "SIMPLII.csv", simplii_v2)
+        assert s1 == 200 and d_s1["target_filename"] == "SIMPLII.csv"
+        assert s2 == 200 and d_s2["renamed"] is True
+        assert re.match(r"^SIMPLII_\d{8}_\d{6}(_\d+)?\.csv$", d_s2["target_filename"])
+
+        cibc_v5 = b"2026-10-05,STORE FIVE,50.00,,5223********3915\n"
+        cibc_v6 = b"2026-10-06,STORE SIX,60.00,,5223********3915\n"
+        g1, d_g1 = _upload(server, cookie_pair, csrf_token, "october.csv", cibc_v5)
+        g2, d_g2 = _upload(server, cookie_pair, csrf_token, "october.csv", cibc_v6)
+        assert g1 == 200 and d_g1["target_filename"] == "cibc_october.csv"
+        assert g2 == 200 and d_g2["renamed"] is True
+        assert re.match(r"^cibc_october_\d{8}_\d{6}(_\d+)?\.csv$", d_g2["target_filename"])
+
+        # All 8 saved raw files are recognized in inventory and parseable by process_bank_data
+        status, _, inv_body = _raw_request(
+            server.server_port,
+            "GET",
+            "/api/files/inventory",
+            headers={"Cookie": cookie_pair},
+        )
+        assert status == 200
+        inv = json.loads(inv_body.decode("utf-8"))
+        assert len(inv["raw_files"]) == 8
+        assert all(item["recognized"] is True for item in inv["raw_files"])
+
+        parsed_df = process_bank_data(str(raw_dir))
+        assert len(parsed_df) == 8
     finally:
         _stop_server(server, thread)
 
@@ -381,7 +530,7 @@ def test_clipboard_recopy_utility(tmp_path: Path):
         )
         assert status == 422
 
-        # Valid 13-column CSV -> 200 with headerless TSV passed to mocked pbcopy
+        # Valid 13-column CSV -> 200 with TSV (including header row) passed to mocked pbcopy
         header = ",".join(EXPECTED_LEDGER_COLUMNS)
         row = ',2026-10-01,"WALMART, SUPERCENTER",45.67,Food & Dining: Groceries,rogers_cc,,,Grocery purchase,,No,,'
         latest_csv.write_text(f"{header}\n{row}\n", encoding="utf-8")
@@ -397,16 +546,17 @@ def test_clipboard_recopy_utility(tmp_path: Path):
             payload = json.loads(body.decode("utf-8"))
             assert payload["ok"] is True
             assert payload["copied_rows"] == 1
+            assert payload["include_header"] is True
 
             mock_run.assert_called_once()
             args, kwargs = mock_run.call_args
             assert args[0] == ["pbcopy"]
             assert kwargs["check"] is True
             tsv_text = kwargs["input"].decode("utf-8")
-            assert "Year Month" not in tsv_text
             lines = tsv_text.strip("\r\n").split("\n")
-            assert len(lines) == 1
-            cols = lines[0].split("\t")
+            assert len(lines) == 2
+            assert lines[0].split("\t") == EXPECTED_LEDGER_COLUMNS
+            cols = lines[1].split("\t")
             assert len(cols) == 13
             assert cols[1] == "2026-10-01"
             assert cols[2] == "WALMART, SUPERCENTER"

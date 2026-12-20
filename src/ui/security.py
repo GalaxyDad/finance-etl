@@ -197,6 +197,13 @@ class SafePathPolicy:
             raise SecurityViolationError(f"Reference CSV not allowlisted: {canonical_name!r}")
         return self._assert_no_symlinks_and_confined(self.reference_dir, self.reference_dir / canonical_name)
 
+    def resolve_reference_archive_csv(self, filename: str) -> Path:
+        clean = self._validate_clean_filename(filename)
+        if not clean.lower().endswith(".csv"):
+            raise SecurityViolationError("Reference archive backups must have a .csv extension.")
+        archive_dir = self.reference_dir / "archive"
+        return self._assert_no_symlinks_and_confined(archive_dir, archive_dir / clean)
+
     def resolve_rule_file(self, rule_id: str) -> Path:
         if rule_id not in RULE_FILES:
             raise SecurityViolationError(f"Unknown rule_id: {rule_id!r}")
@@ -235,6 +242,30 @@ class SafePathPolicy:
                 os.fsync(tmp_file.fileno())
             os.replace(tmp_name, resolved)
             tmp_name = None
+        finally:
+            if tmp_name is not None and os.path.exists(tmp_name):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+
+    def atomic_write_new_bytes(self, target_path: Path, data: bytes) -> None:
+        """Atomically write bytes to a new path without overwriting an existing file."""
+        resolved = self._assert_writable_target(target_path)
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        tmp_name: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=resolved.parent,
+                prefix=".tmp_",
+                delete=False,
+            ) as tmp_file:
+                tmp_name = tmp_file.name
+                tmp_file.write(data)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.link(tmp_name, resolved)
         finally:
             if tmp_name is not None and os.path.exists(tmp_name):
                 try:

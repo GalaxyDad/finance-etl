@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import subprocess
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -24,6 +25,16 @@ from src.etl import (
 from src.ui.security import SafePathPolicy
 
 logger = logging.getLogger(__name__)
+_RAW_INTAKE_LOCK = threading.Lock()
+_REFERENCE_BACKUP_LOCK = threading.Lock()
+
+AMAZON_REFERENCE_CSVS: frozenset[str] = frozenset(
+    {
+        "Order History.csv",
+        "Refund Details.csv",
+    }
+)
+AMAZON_BACKUP_KEEP_LAST = 3
 
 EXPECTED_LEDGER_COLUMNS: list[str] = [
     "Year Month",
@@ -229,53 +240,177 @@ def classify_csv_bytes(filename: str, content: bytes) -> dict:
     )
 
 
+def _build_timestamped_filename(target_filename: str, timestamp: str, counter: int = 0) -> str:
+    """Append a YYYYMMDD_HHMMSS timestamp (and optional counter) before the .csv extension."""
+    path = Path(target_filename)
+    suffix = path.suffix
+    stem = path.stem
+    if counter <= 0:
+        return f"{stem}_{timestamp}{suffix}"
+    return f"{stem}_{timestamp}_{counter}{suffix}"
+
+
+def _backup_amazon_reference_file(
+    policy: SafePathPolicy,
+    target_path: Path,
+    canonical_name: str,
+    keep_last: int = AMAZON_BACKUP_KEEP_LAST,
+) -> str:
+    """Save a timestamped backup of an existing Amazon reference CSV and retain the last N backups."""
+    existing_bytes = target_path.read_bytes()
+    stem = Path(canonical_name).stem
+    backup_pattern = re.compile(rf"^{re.escape(stem)}_(\d{{8}}_\d{{6}})(?:_(\d+))?\.csv$")
+
+    with _REFERENCE_BACKUP_LOCK:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        counter = 0
+        while True:
+            backup_name = _build_timestamped_filename(canonical_name, timestamp, counter)
+            backup_path = policy.resolve_reference_archive_csv(backup_name)
+            if not backup_path.exists():
+                try:
+                    policy.atomic_write_new_bytes(backup_path, existing_bytes)
+                    break
+                except FileExistsError:
+                    pass
+            counter += 1
+
+        archive_dir = backup_path.parent
+        matched_backups: list[tuple[tuple[str, int], Path]] = []
+        for entry in archive_dir.iterdir():
+            if not entry.is_file() or entry.is_symlink():
+                continue
+            m = backup_pattern.match(entry.name)
+            if m:
+                sort_key = (m.group(1), int(m.group(2) or 0))
+                matched_backups.append((sort_key, entry))
+
+        matched_backups.sort(key=lambda item: item[0])
+        if len(matched_backups) > keep_last:
+            to_remove = matched_backups[:-keep_last]
+            for _, old_path in to_remove:
+                try:
+                    old_path.unlink()
+                except OSError as exc:
+                    logger.warning("Failed to prune old Amazon backup %s: %s", old_path.name, exc)
+            logger.info(
+                "Pruned %d older backup(s) for %s in data/reference/archive/ (keeping last %d).",
+                len(to_remove),
+                canonical_name,
+                keep_last,
+            )
+
+    logger.info("Backed up previous %s to data/reference/archive/%s", canonical_name, backup_name)
+    return backup_name
+
+
 def save_intake_csv(
     policy: SafePathPolicy,
     filename: str,
     content: bytes,
     allow_overwrite: bool = False,
 ) -> dict:
-    """Validate, route, check overwrite protection, and atomically save an uploaded CSV."""
+    """Validate, route, auto-timestamp duplicate raw files, check reference overwrite protection, and atomically save."""
     classified = classify_csv_bytes(filename, content)
-    target_filename = classified["target_filename"]
-    if classified["category"] == "raw":
-        target_path = policy.resolve_raw_csv(target_filename)
-    else:
-        target_path = policy.resolve_reference_csv(target_filename)
+    original_target = classified["target_filename"]
 
+    if classified["category"] == "raw":
+        with _RAW_INTAKE_LOCK:
+            candidate_name = original_target
+            renamed = False
+            timestamp: str | None = None
+            counter = 0
+
+            while True:
+                target_path = policy.resolve_raw_csv(candidate_name)
+                if not target_path.exists():
+                    try:
+                        policy.atomic_write_new_bytes(target_path, content)
+                        break
+                    except FileExistsError:
+                        pass
+
+                if timestamp is None:
+                    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                    counter = 0
+                else:
+                    counter += 1
+                candidate_name = _build_timestamped_filename(original_target, timestamp, counter)
+                renamed = True
+
+            st = target_path.stat()
+
+        if renamed:
+            logger.info(
+                "Saved raw intake file %s (auto-timestamped from %s; %s, %d bytes)",
+                candidate_name,
+                original_target,
+                classified["detected_source"],
+                st.st_size,
+            )
+        else:
+            logger.info(
+                "Saved raw intake file %s (%s, %d bytes)",
+                candidate_name,
+                classified["detected_source"],
+                st.st_size,
+            )
+
+        return {
+            "ok": True,
+            "category": "raw",
+            "target_filename": candidate_name,
+            "original_target_filename": original_target,
+            "renamed": renamed,
+            "detected_source": classified["detected_source"],
+            "account": classified.get("account"),
+            "size_bytes": st.st_size,
+            "modified_at": _iso_mtime(st.st_mtime),
+            "overwritten": False,
+        }
+
+    target_path = policy.resolve_reference_csv(original_target)
     existed = target_path.exists()
     if existed and not allow_overwrite:
         st = target_path.stat()
         raise FileOverwriteConflictError(
             {
-                "error": f"File already exists: {target_filename}",
+                "error": f"File already exists: {original_target}",
                 "category": classified["category"],
-                "target_filename": target_filename,
+                "target_filename": original_target,
                 "detected_source": classified["detected_source"],
                 "existing_size_bytes": st.st_size,
                 "existing_modified_at": _iso_mtime(st.st_mtime),
             }
         )
 
+    backup_filename: str | None = None
+    if existed and original_target in AMAZON_REFERENCE_CSVS:
+        backup_filename = _backup_amazon_reference_file(policy, target_path, original_target)
+
     policy.atomic_write_bytes(target_path, content)
     st = target_path.stat()
     logger.info(
-        "Saved %s intake file %s (%s, %d bytes, overwritten=%s)",
+        "Saved %s intake file %s (%s, %d bytes, overwritten=%s, backup=%s)",
         classified["category"],
-        target_filename,
+        original_target,
         classified["detected_source"],
         st.st_size,
         existed,
+        backup_filename,
     )
     return {
         "ok": True,
         "category": classified["category"],
-        "target_filename": target_filename,
+        "target_filename": original_target,
+        "original_target_filename": original_target,
+        "renamed": False,
         "detected_source": classified["detected_source"],
         "account": classified.get("account"),
         "size_bytes": st.st_size,
         "modified_at": _iso_mtime(st.st_mtime),
         "overwritten": existed,
+        "backup_filename": backup_filename,
     }
 
 
@@ -472,13 +607,14 @@ def recopy_latest_to_clipboard(policy: SafePathPolicy) -> dict:
             "Output CSV does not match the strict 13-column consolidated ledger schema."
         )
 
-    tsv_bytes = df.write_csv(include_header=False, separator="\t").encode("utf-8")
+    tsv_bytes = df.write_csv(include_header=True, separator="\t").encode("utf-8")
     subprocess.run(["pbcopy"], input=tsv_bytes, check=True, timeout=5)
     st = latest_path.stat()
-    logger.info("Copied %d rows from consolidated_ledger_latest.csv to macOS clipboard.", len(df))
+    logger.info("Copied %d rows (with header row) from consolidated_ledger_latest.csv to macOS clipboard.", len(df))
     return {
         "ok": True,
         "copied_rows": len(df),
+        "include_header": True,
         "filename": "consolidated_ledger_latest.csv",
         "modified_at": _iso_mtime(st.st_mtime),
     }

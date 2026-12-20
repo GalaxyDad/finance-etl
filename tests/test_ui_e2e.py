@@ -263,7 +263,20 @@ def test_full_e2e_user_journey_over_http_and_sse(tmp_path: Path, monkeypatch):
 
         assert (workspace / "data" / "raw" / "cibc_bank_october.csv").is_file()
 
-        # Overwrite protection: 409 without flag, 200 with X-Allow-Overwrite: true
+        # Duplicate raw upload auto-timestamps without overwriting existing file
+        rogers_dup_csv = (
+            "Date,Activity Status,Merchant Name,Amount,Reference Number\n"
+            "2026-10-05,Posted,WALMART SUPERCENTER,45.67,REF100\n"
+        ).encode("utf-8")
+        status, dup_res = _upload_csv(port, cookie_pair, csrf_token, "rogers_transactions.csv", rogers_dup_csv)
+        assert status == 200
+        assert dup_res["renamed"] is True
+        assert dup_res["overwritten"] is False
+        assert dup_res["target_filename"] != "rogers_transactions.csv"
+        assert (workspace / "data" / "raw" / "rogers_transactions.csv").read_bytes() == ROGERS_CSV
+        assert (workspace / "data" / "raw" / dup_res["target_filename"]).read_bytes() == rogers_dup_csv
+
+        # Reference overwrite protection: 409 without flag, 200 with X-Allow-Overwrite: true
         status, _ = _upload_csv(port, cookie_pair, csrf_token, "Order History.csv", ORDER_HISTORY_CSV)
         assert status == 409
         status, res = _upload_csv(
@@ -275,7 +288,7 @@ def test_full_e2e_user_journey_over_http_and_sse(tmp_path: Path, monkeypatch):
         status, _, inv_body = _raw_request(port, "GET", "/api/files/inventory", headers={"Cookie": cookie_pair})
         assert status == 200
         inv = json.loads(inv_body.decode("utf-8"))
-        assert len(inv["raw_files"]) == 5
+        assert len(inv["raw_files"]) == 6
         assert all(item["recognized"] is True for item in inv["raw_files"])
         assert len(inv["reference_files"]) == 4
         assert all(item["present"] is True for item in inv["reference_files"])
@@ -431,9 +444,9 @@ def test_full_e2e_user_journey_over_http_and_sse(tmp_path: Path, monkeypatch):
         assert clip_res["copied_rows"] == len(out_df)
 
         tsv_lines = clipboard_out.read_text(encoding="utf-8").strip("\r\n").split("\n")
-        assert len(tsv_lines) == len(out_df)
-        assert "Year Month" not in tsv_lines[0]
-        assert len(tsv_lines[0].split("\t")) == 13
+        assert len(tsv_lines) == len(out_df) + 1
+        assert tsv_lines[0].split("\t") == EXPECTED_LEDGER_COLUMNS
+        assert len(tsv_lines[1].split("\t")) == 13
     finally:
         server.shutdown()
         thread.join(timeout=2.0)
