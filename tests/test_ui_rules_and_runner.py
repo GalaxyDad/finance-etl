@@ -513,3 +513,109 @@ def test_job_runner_single_flight_lock_and_sse_streaming(tmp_path: Path):
         assert server.active_sse_clients == 0
     finally:
         _stop_server(server, thread)
+
+
+def test_cache_inspector_deterministic_validation_and_sync_flag(tmp_path: Path):
+    args, preview = validate_pipeline_options({"sync_cache_from_register": True, "dry_run": True})
+    assert "--sync-cache-from-register" in args
+    assert "--dry-run" in args
+    assert "--sync-cache-from-register" in preview
+
+    ref_dir = tmp_path / "data" / "reference"
+    ref_dir.mkdir(parents=True)
+    (ref_dir / "Jenn Mike Finance Tracker - Categories.csv").write_text(
+        "Category,Jenn Mike Category,Full Category\n"
+        "Groceries,Food & Dining,Food & Dining: Groceries\n"
+        "Internet,Bills & Utilities,Bills & Utilities: Internet\n",
+        encoding="utf-8",
+    )
+    (ref_dir / "Jenn Mike Finance Tracker - Mike Transaction Register.csv").write_text(
+        "Date,Transaction Details,Amount,Category\n"
+        "2026-10-01,COSTCO WHOLESALE,80.00,Food & Dining: Groceries\n",
+        encoding="utf-8",
+    )
+
+    server, thread = _start_server(tmp_path)
+    try:
+        cookie_pair, csrf_token = _bootstrap_session(server)
+        auth_get = {"Cookie": cookie_pair}
+        auth_mut = {
+            "Cookie": cookie_pair,
+            "Origin": f"http://127.0.0.1:{server.server_port}",
+            "X-CSRF-Token": csrf_token,
+            "Content-Type": "application/json",
+        }
+
+        # Invalid deterministic rule rejected with 400
+        status, _, _ = _raw_request(
+            server.server_port,
+            "PUT",
+            "/api/rules/category_hints",
+            headers=auth_mut,
+            body=json.dumps({"content": "CONTAINS: BELL => MadeUp: Category\n"}).encode("utf-8"),
+        )
+        assert status == 400
+
+        # Valid deterministic rule accepted
+        status, _, _ = _raw_request(
+            server.server_port,
+            "PUT",
+            "/api/rules/category_hints",
+            headers=auth_mut,
+            body=json.dumps({"content": "CONTAINS: BELL => Bills & Utilities: Internet\n"}).encode("utf-8"),
+        )
+        assert status == 200
+
+        # Sync cache from register via API
+        status, _, sync_body = _raw_request(
+            server.server_port, "POST", "/api/cache/sync-register", headers=auth_mut
+        )
+        assert status == 200
+        assert json.loads(sync_body.decode("utf-8"))["updated_count"] == 1
+
+        # Edit & lock a cache entry, verify it survives rule edit, then evict it
+        status, _, put_body = _raw_request(
+            server.server_port,
+            "PUT",
+            "/api/cache/entry",
+            headers=auth_mut,
+            body=json.dumps({
+                "key": "BELL CANADA||expense",
+                "category": "Bills & Utilities: Internet",
+                "suggested_filter": "No",
+                "locked": True,
+            }).encode("utf-8"),
+        )
+        assert status == 200
+        assert json.loads(put_body.decode("utf-8"))["entry"]["locked"] is True
+
+        status, _, rule_body = _raw_request(
+            server.server_port,
+            "PUT",
+            "/api/rules/personal_keywords",
+            headers=auth_mut,
+            body=json.dumps({"content": "Gaming\n"}).encode("utf-8"),
+        )
+        assert status == 200
+        assert json.loads(rule_body.decode("utf-8"))["preserved_locked_count"] == 2
+
+        status, _, list_body = _raw_request(
+            server.server_port, "GET", "/api/cache?q=BELL&locked=1", headers=auth_get
+        )
+        assert status == 200
+        listed = json.loads(list_body.decode("utf-8"))
+        assert len(listed["entries"]) == 1
+        assert listed["entries"][0]["key"] == "BELL CANADA||expense"
+
+        status, _, evict_body = _raw_request(
+            server.server_port,
+            "POST",
+            "/api/cache/evict",
+            headers=auth_mut,
+            body=json.dumps({"key": "BELL CANADA||expense"}).encode("utf-8"),
+        )
+        assert status == 200
+        assert json.loads(evict_body.decode("utf-8"))["evicted_key"] == "BELL CANADA||expense"
+    finally:
+        _stop_server(server, thread)
+

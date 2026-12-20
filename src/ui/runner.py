@@ -28,6 +28,7 @@ ALLOWED_PIPELINE_KEYS: frozenset[str] = frozenset(
         "no_clipboard",
         "archive_raw",
         "abort_on_validation_failure",
+        "sync_cache_from_register",
     }
 )
 
@@ -38,6 +39,7 @@ _BOOL_KEYS: tuple[str, ...] = (
     "no_clipboard",
     "archive_raw",
     "abort_on_validation_failure",
+    "sync_cache_from_register",
 )
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -113,6 +115,8 @@ def validate_pipeline_options(payload: dict) -> tuple[list[str], str]:
         cli_args.append("--archive-raw")
     if payload.get("abort_on_validation_failure", False):
         cli_args.append("--abort-on-validation-failure")
+    if payload.get("sync_cache_from_register", False):
+        cli_args.append("--sync-cache-from-register")
     if keep_last != 3:
         cli_args.extend(["--keep-last", str(keep_last)])
 

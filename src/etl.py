@@ -9,13 +9,293 @@ import logging
 import re
 import time
 import hashlib
-from datetime import datetime, timedelta
+import tempfile
+from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 from src.amazon import AmazonProcessor
 
 load_dotenv()
 
 logger = logging.getLogger(__name__)
+
+EXPECTED_ACCOUNTS: tuple[str, ...] = (
+    "rogers_cc",
+    "simplii",
+    "cibc",
+    "wealthsimple_activities",
+    "wealthsimple_credit",
+)
+
+_CACHE_KEY_SEP = "||"
+_VALID_DIRECTIONS = frozenset({"expense", "credit"})
+_DETERMINISTIC_RULE_RE = re.compile(r"^(EXACT|CONTAINS)\s*:\s*(.+?)\s*=>\s*(.+)$", re.IGNORECASE)
+
+
+def _atomic_write_json(path: str, payload: dict) -> None:
+    """Atomically write JSON to disk using a same-directory temp file and os.replace."""
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=parent, prefix=".tmp_", delete=False
+        ) as tmp_file:
+            tmp_name = tmp_file.name
+            json.dump(payload, tmp_file, indent=4)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_name, path)
+        tmp_name = None
+    finally:
+        if tmp_name is not None and os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def make_merchant_cache_key(normalized_merchant: str, direction: str) -> str:
+    """Build a direction-aware cache key ('MERCHANT||expense' or 'MERCHANT||credit')."""
+    if direction not in _VALID_DIRECTIONS:
+        raise ValueError(f"Invalid direction {direction!r}; expected 'expense' or 'credit'.")
+    return f"{normalized_merchant}{_CACHE_KEY_SEP}{direction}"
+
+
+def split_merchant_cache_key(key: str) -> tuple[str, str | None]:
+    """Split a cache key into (merchant, direction_or_none)."""
+    if not isinstance(key, str):
+        return "", None
+    if _CACHE_KEY_SEP in key:
+        merchant_part, suffix = key.rsplit(_CACHE_KEY_SEP, 1)
+        if suffix in _VALID_DIRECTIONS:
+            return merchant_part, suffix
+    return key, None
+
+
+def lookup_merchant_cache(cache: dict, normalized_merchant: str, direction: str | None = None) -> dict | None:
+    """Look up a direction-aware cache entry first, falling back to legacy merchant-only key."""
+    if not isinstance(cache, dict) or not normalized_merchant:
+        return None
+    if direction in _VALID_DIRECTIONS:
+        composite = make_merchant_cache_key(normalized_merchant, direction)
+        if composite in cache:
+            return cache[composite]
+    if normalized_merchant in cache:
+        return cache[normalized_merchant]
+    return None
+
+
+def _parse_deterministic_line(line: str) -> tuple[dict | None, str | None]:
+    """Parse a single EXACT:/CONTAINS: line. Returns (rule_dict, error_message)."""
+    stripped = (line or "").strip()
+    match = _DETERMINISTIC_RULE_RE.match(stripped)
+    if not match:
+        return None, None
+
+    kind = match.group(1).upper()
+    pattern = match.group(2).strip()
+    rhs = match.group(3).strip()
+    if not pattern:
+        return None, f"Deterministic rule pattern cannot be empty: {stripped}"
+
+    parts = [p.strip() for p in rhs.split("|")]
+    category = parts[0].strip() if parts else ""
+    if not category:
+        return None, f"Deterministic rule category cannot be empty: {stripped}"
+
+    sign_filter = None
+    filter_reason = ""
+    for modifier in parts[1:]:
+        if not modifier:
+            continue
+        if ":" not in modifier:
+            return None, f"Invalid deterministic rule modifier '{modifier}' in: {stripped}"
+        mod_key, mod_val = modifier.split(":", 1)
+        mod_key_upper = mod_key.strip().upper()
+        mod_val_clean = mod_val.strip()
+        if mod_key_upper == "SIGN":
+            sig = mod_val_clean.lower()
+            if sig not in _VALID_DIRECTIONS:
+                return None, f"Invalid SIGN modifier '{mod_val_clean}' (expected 'expense' or 'credit') in: {stripped}"
+            sign_filter = sig
+        elif mod_key_upper == "FILTER":
+            if not mod_val_clean:
+                return None, f"FILTER modifier requires a reason in: {stripped}"
+            filter_reason = mod_val_clean
+        else:
+            return None, f"Unknown modifier '{mod_key.strip()}' in: {stripped}"
+
+    return (
+        {
+            "kind": kind,
+            "pattern": pattern,
+            "pattern_upper": pattern.upper(),
+            "category": category,
+            "sign": sign_filter,
+            "filter_reason": filter_reason,
+            "raw": stripped,
+        },
+        None,
+    )
+
+
+def validate_deterministic_rules(category_hints: list[str] | None, allowed_categories: list[str] | None = None) -> list[str]:
+    """Validate deterministic EXACT:/CONTAINS: lines and return a list of error strings."""
+    errors: list[str] = []
+    allowed_set = set(allowed_categories) if allowed_categories else set()
+    for line in (category_hints or []):
+        rule, err = _parse_deterministic_line(line)
+        if err:
+            errors.append(err)
+            continue
+        if rule is None:
+            continue
+        if allowed_set and rule["category"] not in allowed_set:
+            errors.append(
+                f"Deterministic rule references unknown category '{rule['category']}' (not in Categories.csv): {rule['raw']}"
+            )
+    return errors
+
+
+def parse_deterministic_rules(
+    category_hints: list[str] | None,
+    allowed_categories: list[str] | None = None,
+) -> tuple[list[dict], list[str]]:
+    """Split category hints into (deterministic_rules, remaining_llm_hints)."""
+    det_rules: list[dict] = []
+    llm_hints: list[str] = []
+    allowed_set = set(allowed_categories) if allowed_categories else set()
+
+    for line in (category_hints or []):
+        rule, err = _parse_deterministic_line(line)
+        if err:
+            logger.warning(f"Skipping invalid deterministic rule: {err}")
+            continue
+        if rule is None:
+            llm_hints.append(line)
+            continue
+        if allowed_set and rule["category"] not in allowed_set:
+            logger.warning(
+                f"Skipping deterministic rule with unknown category '{rule['category']}': {rule['raw']}"
+            )
+            continue
+        det_rules.append(rule)
+    return det_rules, llm_hints
+
+
+def match_deterministic_rule(merchant: str, direction: str | None, rules: list[dict]) -> dict | None:
+    """Match a merchant and optional direction against parsed deterministic fast-path rules."""
+    if not rules or not isinstance(merchant, str) or not merchant.strip():
+        return None
+    raw_upper = merchant.strip().upper()
+    norm_upper = normalize_merchant_name(merchant)
+    for rule in rules:
+        req_sign = rule.get("sign")
+        if req_sign and direction in _VALID_DIRECTIONS and direction != req_sign:
+            continue
+        if req_sign and direction is None:
+            continue
+        pat = rule["pattern_upper"]
+        matched = False
+        if rule["kind"] == "EXACT":
+            matched = (raw_upper == pat) or (norm_upper == pat)
+        else:
+            matched = (pat in raw_upper) or (pat in norm_upper)
+        if matched:
+            filter_reason = rule.get("filter_reason") or ""
+            return {
+                "category": rule["category"],
+                "categorization_explanation": f"Rule {rule['kind']}: {rule['pattern']}"[:60],
+                "flag": "",
+                "suggested_filter": "Yes" if filter_reason else "No",
+                "filter_reason": filter_reason,
+                "source": "deterministic",
+            }
+    return None
+
+
+def compute_account_coverage(
+    raw_df: pl.DataFrame | None,
+    max_reg_date: str | None = None,
+    stale_days: int = 14,
+) -> dict:
+    """Evaluate row counts, date ranges, and missing/stale alerts across all EXPECTED_ACCOUNTS."""
+    per_account: dict[str, dict] = {}
+    cohort_max_dt = None
+
+    if raw_df is not None and len(raw_df) > 0 and {"Account", "Date"}.issubset(set(raw_df.columns)):
+        grouped = raw_df.group_by("Account").agg([
+            pl.len().alias("count"),
+            pl.col("Date").min().alias("min_date"),
+            pl.col("Date").max().alias("max_date"),
+        ])
+        for row in grouped.iter_rows(named=True):
+            acc = row["Account"]
+            min_dt = row["min_date"]
+            max_dt = row["max_date"]
+            if max_dt is not None and (cohort_max_dt is None or max_dt > cohort_max_dt):
+                cohort_max_dt = max_dt
+            per_account[acc] = {
+                "count": int(row["count"]),
+                "min_date": str(min_dt) if min_dt is not None else None,
+                "max_date": str(max_dt) if max_dt is not None else None,
+                "max_date_obj": max_dt,
+            }
+
+    ref_dt = cohort_max_dt
+    if ref_dt is None and max_reg_date:
+        try:
+            ref_dt = datetime.strptime(max_reg_date, "%Y-%m-%d").date()
+        except ValueError:
+            ref_dt = None
+
+    accounts_report: list[dict] = []
+    missing_accounts: list[str] = []
+    stale_accounts: list[str] = []
+
+    all_accounts = list(EXPECTED_ACCOUNTS) + sorted(a for a in per_account if a not in EXPECTED_ACCOUNTS)
+    for acc in all_accounts:
+        info = per_account.get(acc)
+        if not info or info["count"] == 0:
+            missing_accounts.append(acc)
+            accounts_report.append({
+                "account": acc,
+                "count": 0,
+                "min_date": None,
+                "max_date": None,
+                "lag_days": None,
+                "status": "missing",
+                "note": "No staged rows for this account",
+            })
+            continue
+
+        max_dt_obj = info["max_date_obj"]
+        lag_days = (ref_dt - max_dt_obj).days if (ref_dt is not None and max_dt_obj is not None) else 0
+        if lag_days > stale_days:
+            status = "stale"
+            stale_accounts.append(acc)
+            note = f"Latest row is {lag_days} days behind {ref_dt}"
+        else:
+            status = "ok"
+            note = f"{info['min_date']} to {info['max_date']}"
+
+        accounts_report.append({
+            "account": acc,
+            "count": info["count"],
+            "min_date": info["min_date"],
+            "max_date": info["max_date"],
+            "lag_days": max(0, lag_days) if lag_days is not None else None,
+            "status": status,
+            "note": note,
+        })
+
+    return {
+        "reference_date": str(ref_dt) if ref_dt is not None else None,
+        "stale_days": stale_days,
+        "accounts": accounts_report,
+        "missing_accounts": missing_accounts,
+        "stale_accounts": stale_accounts,
+    }
 
 _LAST_PARSE_REPORT = {
     "parsed_files": [],
@@ -34,7 +314,7 @@ def get_last_parse_report() -> dict:
 def check_and_update_keywords_hash(reference_dir: str, personal_keywords: list[str] = None, exclusion_keywords: list[str] = None, category_hints: list[str] = None) -> bool:
     """
     Checks if personal keywords, exclusions, or category hints have changed since the last run by comparing SHA256 hashes.
-    If changed, invalidates (deletes) the merchant_cache.json file to force recategorization.
+    If changed, invalidates unlocked entries in merchant_cache.json (preserving locked entries; removing file if none remain).
     Returns True if cache was invalidated due to keywords change, False otherwise.
     """
     combined_data = {
@@ -55,8 +335,25 @@ def check_and_update_keywords_hash(reference_dir: str, personal_keywords: list[s
                 prev_hash = f.read().strip()
             if prev_hash != current_hash:
                 if os.path.exists(cache_path):
-                    os.remove(cache_path)
-                    logger.info("personal_soft_filter_keywords.txt changed since last run. Invalidated merchant cache.")
+                    preserved_locked = {}
+                    try:
+                        with open(cache_path, 'r', encoding='utf-8') as cf:
+                            raw_cache = json.load(cf)
+                        if isinstance(raw_cache, dict):
+                            preserved_locked = {
+                                k: v for k, v in raw_cache.items()
+                                if isinstance(v, dict) and v.get("locked") is True
+                            }
+                    except Exception as read_err:
+                        logger.warning(f"Error reading cache for selective invalidation: {read_err}")
+                    if preserved_locked:
+                        _atomic_write_json(cache_path, preserved_locked)
+                        logger.info(
+                            f"Rule files changed since last run. Evicted unlocked cache entries and preserved {len(preserved_locked)} locked entry(ies)."
+                        )
+                    else:
+                        os.remove(cache_path)
+                        logger.info("Rule files changed since last run. Invalidated merchant cache.")
                 invalidated = True
         except Exception as e:
             logger.warning(f"Error checking keywords hash: {e}")
@@ -439,7 +736,7 @@ def load_merchant_cache(reference_dir: str, allowed_categories: list[str] = None
     cache_path = os.path.join(reference_dir, 'merchant_cache.json')
     if os.path.exists(cache_path):
         try:
-            with open(cache_path, 'r') as f:
+            with open(cache_path, 'r', encoding='utf-8') as f:
                 raw_cache = json.load(f)
             if not isinstance(raw_cache, dict):
                 return {}
@@ -454,13 +751,144 @@ def load_merchant_cache(reference_dir: str, allowed_categories: list[str] = None
                 if allowed_set and len(allowed_set) > 10 and cat not in allowed_set:
                     continue
                 cleaned_cache[k] = v
-                norm_k = normalize_merchant_name(k)
-                if norm_k and norm_k not in cleaned_cache:
-                    cleaned_cache[norm_k] = v
+                merch_part, dir_part = split_merchant_cache_key(k)
+                norm_m = normalize_merchant_name(merch_part)
+                if norm_m:
+                    norm_key = make_merchant_cache_key(norm_m, dir_part) if dir_part else norm_m
+                    if norm_key not in cleaned_cache:
+                        cleaned_cache[norm_key] = v
             return cleaned_cache
         except Exception as e:
             logger.warning(f"Error reading cache: {e}")
     return {}
+
+
+def sync_cache_from_register(reference_dir: str, apply: bool = True, overwrite_manual: bool = False) -> dict:
+    """
+    Compare latest register categories per (normalized merchant, direction) against merchant_cache.json.
+    Sign convention in Mike Transaction Register.csv: Amount > 0 is 'expense', Amount <= 0 is 'credit'.
+    When apply=True, updates drifting cache entries as locked/register-sourced.
+    """
+    reg_path = os.path.join(reference_dir, "Jenn Mike Finance Tracker - Mike Transaction Register.csv")
+    cache_path = os.path.join(reference_dir, "merchant_cache.json")
+    if not os.path.exists(reg_path):
+        return {"drift_count": 0, "updated_count": 0, "diffs": []}
+
+    allowed_categories = load_allowed_categories(reference_dir)
+    allowed_set = set(allowed_categories) if allowed_categories else set()
+
+    try:
+        reg_df = pl.read_csv(reg_path, null_values=[""], infer_schema_length=0)
+        reg_df = reg_df.rename({col: col.strip().lstrip('\ufeff') for col in reg_df.columns})
+    except Exception as e:
+        logger.warning(f"Failed to read register for cache sync: {e}")
+        return {"drift_count": 0, "updated_count": 0, "diffs": []}
+
+    required_cols = {"Date", "Transaction Details", "Category", "Amount"}
+    if not required_cols.issubset(set(reg_df.columns)):
+        return {"drift_count": 0, "updated_count": 0, "diffs": []}
+
+    parsed_df = (
+        reg_df.with_columns(
+            pl.coalesce([
+                pl.col("Date").str.strip_chars().str.strptime(pl.Date, "%Y-%m-%d", strict=False),
+                pl.col("Date").str.strip_chars().str.strptime(pl.Date, "%m/%d/%Y", strict=False),
+                pl.col("Date").str.strip_chars().str.strptime(pl.Date, "%Y/%m/%d", strict=False),
+            ]).alias("_dt"),
+            pl.col("Amount").str.replace_all(r'[\$,]', '').cast(pl.Float64, strict=False).alias("_amt"),
+            pl.col("Transaction Details").fill_null("").str.strip_chars().alias("_details"),
+            pl.col("Category").fill_null("").str.strip_chars().alias("_cat"),
+        )
+        .drop_nulls(subset=["_dt", "_amt"])
+        .filter(
+            (pl.col("_details") != "")
+            & (pl.col("_cat") != "")
+            & (pl.col("_cat").str.to_uppercase() != "UNCATEGORIZED")
+            & (~pl.col("_details").str.to_lowercase().str.starts_with("amzn mktp"))
+        )
+    )
+    if allowed_set:
+        parsed_df = parsed_df.filter(pl.col("_cat").is_in(allowed_set))
+    if len(parsed_df) == 0:
+        return {"drift_count": 0, "updated_count": 0, "diffs": []}
+
+    parsed_df = (
+        parsed_df.with_columns(
+            pl.col("_details").map_elements(normalize_merchant_name, return_dtype=pl.Utf8).alias("_norm"),
+            pl.when(pl.col("_amt") > 0).then(pl.lit("expense")).otherwise(pl.lit("credit")).alias("_dir"),
+        )
+        .filter(pl.col("_norm") != "")
+        .sort("_dt", descending=True)
+    )
+
+    latest_by_key = parsed_df.group_by(["_norm", "_dir"], maintain_order=True).agg([
+        pl.col("_cat").first().alias("register_category"),
+        pl.col("_dt").first().alias("latest_date"),
+        pl.len().alias("row_count"),
+    ])
+
+    raw_cache: dict = {}
+    if os.path.exists(cache_path):
+        try:
+            with open(cache_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                raw_cache = loaded
+        except Exception as e:
+            logger.warning(f"Error reading cache during register sync: {e}")
+
+    lookup_cache = load_merchant_cache(reference_dir)
+    diffs: list[dict] = []
+    updated_count = 0
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    for row in latest_by_key.sort(["_norm", "_dir"]).iter_rows(named=True):
+        norm = row["_norm"]
+        direction = row["_dir"]
+        reg_cat = row["register_category"]
+        cache_key = make_merchant_cache_key(norm, direction)
+        existing = raw_cache.get(cache_key)
+        if existing is None:
+            existing = lookup_merchant_cache(lookup_cache, norm, direction)
+        existing_cat = (existing.get("category") or "").strip() if isinstance(existing, dict) else ""
+        existing_locked = bool(existing.get("locked")) if isinstance(existing, dict) else False
+        existing_source = (existing.get("source") or "") if isinstance(existing, dict) else ""
+
+        if existing_locked and existing_source == "manual" and not overwrite_manual:
+            continue
+
+        if existing_cat != reg_cat:
+            diffs.append({
+                "key": cache_key,
+                "merchant": norm,
+                "direction": direction,
+                "cached_category": existing_cat or None,
+                "register_category": reg_cat,
+                "latest_date": str(row["latest_date"]),
+                "row_count": int(row["row_count"]),
+            })
+            if apply:
+                raw_cache[cache_key] = {
+                    "category": reg_cat,
+                    "categorization_explanation": "Learned from transaction register",
+                    "flag": "",
+                    "suggested_filter": existing.get("suggested_filter", "No") if isinstance(existing, dict) else "No",
+                    "filter_reason": existing.get("filter_reason", "") if isinstance(existing, dict) else "",
+                    "locked": True,
+                    "source": "register",
+                    "updated_at": now_iso,
+                }
+                updated_count += 1
+
+    if apply and updated_count > 0:
+        _atomic_write_json(cache_path, raw_cache)
+        logger.info(f"Synced {updated_count} merchant cache entry(ies) from Mike Transaction Register.")
+
+    return {
+        "drift_count": len(diffs),
+        "updated_count": updated_count,
+        "diffs": diffs,
+    }
 
 
 def load_allowed_categories(reference_dir: str) -> list[str]:
@@ -523,34 +951,44 @@ def select_relevant_history(reg_df: pl.DataFrame, chunk_merchants: list[str] = N
     return [{"merchant": r["Transaction Details"], "category": r["Category"]} for r in shuffled[:limit]]
 
 
-def _build_merchant_context_summary(transactions_df: pl.DataFrame, chunk_merchants: list[str]) -> list[dict]:
-    """Build aggregated transaction metadata (direction, typical amount, accounts, Amazon item flag) for a chunk."""
+def _build_merchant_context_summary(transactions_df: pl.DataFrame, chunk_keys: list[str]) -> list[dict]:
+    """Build aggregated transaction metadata grouped by (normalized merchant, direction) for a chunk."""
     if transactions_df is None or len(transactions_df) == 0:
         return []
-    chunk_set = set(chunk_merchants)
+    chunk_set = set(chunk_keys)
+    uses_composite = any(_CACHE_KEY_SEP in k for k in chunk_keys)
     df_with_norm = transactions_df.with_columns(
         pl.col("Transaction Details").fill_null("").map_elements(normalize_merchant_name, return_dtype=pl.Utf8).alias("_norm"),
-        (pl.col("Note").fill_null("").str.to_lowercase().str.contains("amazon") if "Note" in transactions_df.columns else pl.lit(False)).alias("_is_amzn")
-    ).filter(pl.col("_norm").is_in(chunk_set))
-    
+        pl.when(pl.col("Amount") < 0).then(pl.lit("expense")).otherwise(pl.lit("credit")).alias("_dir"),
+        (pl.col("Note").fill_null("").str.to_lowercase().str.contains("amazon") if "Note" in transactions_df.columns else pl.lit(False)).alias("_is_amzn"),
+    )
+    if uses_composite:
+        df_with_norm = df_with_norm.with_columns(
+            (pl.col("_norm") + pl.lit(_CACHE_KEY_SEP) + pl.col("_dir")).alias("_lookup_key")
+        ).filter(pl.col("_lookup_key").is_in(chunk_set))
+    else:
+        df_with_norm = df_with_norm.with_columns(pl.col("_norm").alias("_lookup_key")).filter(
+            pl.col("_lookup_key").is_in(chunk_set)
+        )
+
     if len(df_with_norm) == 0:
         return []
-        
-    grouped = df_with_norm.group_by("_norm").agg([
+
+    grouped = df_with_norm.group_by(["_lookup_key", "_dir"]).agg([
         pl.col("Amount").mean().alias("avg_amt"),
         pl.col("Account").unique().sort().alias("accounts"),
-        pl.col("_is_amzn").any().alias("is_amazon_item")
-    ]).sort("_norm")
-    
+        pl.col("_is_amzn").any().alias("is_amazon_item"),
+    ]).sort("_lookup_key")
+
     summary = []
     for row in grouped.iter_rows(named=True):
         avg_amt = row["avg_amt"] or 0.0
         summary.append({
-            "merchant": row["_norm"],
-            "direction": "expense" if avg_amt < 0 else "credit_or_income",
+            "merchant": row["_lookup_key"],
+            "direction": "expense" if row["_dir"] == "expense" else "credit_or_income",
             "typical_amount": round(abs(float(avg_amt)), 2),
             "accounts": row["accounts"],
-            "is_amazon_item": bool(row["is_amazon_item"])
+            "is_amazon_item": bool(row["is_amazon_item"]),
         })
     return summary
 
@@ -567,37 +1005,110 @@ def call_gemini_categorization(
     progress_callback=None
 ):
     client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
-    
-    # 0. Load Allowed Categories & Cache (check keywords hash for cache invalidation)
+
+    # 0. Load Allowed Categories, Deterministic Rules & Cache
     categories = load_allowed_categories(reference_dir)
     allowed_set = set(categories)
     enforce_taxonomy = strict_categories or len(allowed_set) > 10
-    
+
+    det_rules, llm_category_hints = parse_deterministic_rules(
+        category_hints,
+        allowed_categories=categories if enforce_taxonomy else None,
+    )
+
     check_and_update_keywords_hash(reference_dir, personal_keywords, exclusion_keywords, category_hints)
     cache_path = os.path.join(reference_dir, 'merchant_cache.json')
     merchant_cache = load_merchant_cache(reference_dir, allowed_categories=categories if enforce_taxonomy else None)
-            
-    # Filter out already cached merchants using normalized names
-    uncached_normalized = set()
-    original_to_normalized = {}
+    # Keep raw disk cache separately so saving new LLM items doesn't drop normalized aliases unexpectedly
+    raw_cache_on_disk: dict = {}
+    if os.path.exists(cache_path):
+        try:
+            with open(cache_path, 'r', encoding='utf-8') as f:
+                loaded_disk = json.load(f)
+            if isinstance(loaded_disk, dict):
+                raw_cache_on_disk = loaded_disk
+        except Exception:
+            raw_cache_on_disk = {}
+
+    use_direction_keys = (
+        transactions_df is not None
+        and len(transactions_df) > 0
+        and {"Transaction Details", "Amount"}.issubset(set(transactions_df.columns))
+    )
+
+    deterministic_mapping: dict = {}
+    deterministic_hits = 0
     cache_hits = 0
-    
-    for m in unique_merchants:
-        norm = normalize_merchant_name(m)
-        original_to_normalized[m] = norm
-        if norm not in merchant_cache:
-            uncached_normalized.add(norm)
+    uncached_keys: list[str] = []
+    uncached_set: set[str] = set()
+    item_to_key: dict = {}
+
+    if use_direction_keys:
+        allowed_merch_set = set(unique_merchants) if unique_merchants is not None else None
+        pairs_df = (
+            transactions_df.with_columns(
+                pl.col("Transaction Details").fill_null("").alias("_orig"),
+                pl.when(pl.col("Amount") < 0).then(pl.lit("expense")).otherwise(pl.lit("credit")).alias("_dir"),
+            )
+            .select(["_orig", "_dir"])
+            .unique()
+        )
+        for row in pairs_df.iter_rows(named=True):
+            orig = row["_orig"]
+            direction = row["_dir"]
+            if allowed_merch_set is not None and orig not in allowed_merch_set:
+                continue
+            det_match = match_deterministic_rule(orig, direction, det_rules)
+            if det_match is not None:
+                deterministic_mapping[(orig, direction)] = det_match
+                deterministic_hits += 1
+                continue
+            norm = normalize_merchant_name(orig)
+            comp_key = make_merchant_cache_key(norm, direction)
+            item_to_key[(orig, direction)] = (norm, direction, comp_key)
+            if lookup_merchant_cache(merchant_cache, norm, direction) is not None:
+                cache_hits += 1
+            elif comp_key not in uncached_set:
+                uncached_set.add(comp_key)
+                uncached_keys.append(comp_key)
+    else:
+        for m in unique_merchants:
+            det_match = match_deterministic_rule(m, None, det_rules)
+            if det_match is not None:
+                deterministic_mapping[m] = det_match
+                deterministic_hits += 1
+                continue
+            norm = normalize_merchant_name(m)
+            item_to_key[m] = (norm, None, norm)
+            if norm in merchant_cache:
+                cache_hits += 1
+            elif norm not in uncached_set:
+                uncached_set.add(norm)
+                uncached_keys.append(norm)
+
+    def _assemble_results() -> dict:
+        result_mapping: dict = dict(deterministic_mapping)
+        if use_direction_keys:
+            for (orig, direction), (norm, _, _) in item_to_key.items():
+                hit = lookup_merchant_cache(merchant_cache, norm, direction)
+                if hit is not None:
+                    result_mapping[(orig, direction)] = hit
         else:
-            cache_hits += 1
-            
-    uncached_merchants = list(uncached_normalized)
-    
-    if not uncached_merchants:
-        logger.info("All merchants found in cache. Skipping Gemini API call.")
-        result_mapping = {m: merchant_cache[norm] for m, norm in original_to_normalized.items() if norm in merchant_cache}
-        logger.info(f"Cache: {cache_hits} hits, 0 new lookups, {len(unique_merchants)} total merchants")
+            for m, (norm, _, _) in item_to_key.items():
+                if norm in merchant_cache:
+                    result_mapping[m] = merchant_cache[norm]
+                elif m in merchant_cache:
+                    result_mapping[m] = merchant_cache[m]
         return result_mapping
-        
+
+    if not uncached_keys:
+        logger.info("All merchants resolved via deterministic rules or cache. Skipping Gemini API call.")
+        result_mapping = _assemble_results()
+        logger.info(
+            f"Cache: {cache_hits} hits, {deterministic_hits} deterministic rule hits, 0 new lookups"
+        )
+        return result_mapping
+
     # 1. Read Historical Register DataFrame
     reg_df = None
     reg_path = os.path.join(reference_dir, 'Jenn Mike Finance Tracker - Mike Transaction Register.csv')
@@ -610,23 +1121,28 @@ def call_gemini_categorization(
     config = {
         "response_mime_type": "application/json",
     }
-    
+
     models_to_try = ['gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-1.5-flash']
     rate_limited_models = set()
 
     chunk_size = 50
-    total_batches = (len(uncached_merchants) + chunk_size - 1) // chunk_size
-    for idx, i in enumerate(range(0, len(uncached_merchants), chunk_size)):
-        chunk = uncached_merchants[i:i + chunk_size]
+    total_batches = (len(uncached_keys) + chunk_size - 1) // chunk_size
+    for idx, i in enumerate(range(0, len(uncached_keys), chunk_size)):
+        chunk = uncached_keys[i:i + chunk_size]
         if progress_callback is not None:
             try:
                 progress_callback(batch_current=idx + 1, batch_total=total_batches, batch_size=len(chunk))
             except Exception:
                 pass
-        history_context = select_relevant_history(reg_df, chunk_merchants=chunk, limit=100)
+        history_merchants = [split_merchant_cache_key(k)[0] for k in chunk]
+        history_context = select_relevant_history(reg_df, chunk_merchants=history_merchants, limit=100)
         merchant_context = _build_merchant_context_summary(transactions_df, chunk)
         context_block = f"\n        Merchant Transaction Context (Direction, Typical Amount, Accounts):\n        {json.dumps(merchant_context)}\n" if merchant_context else ""
-        
+        direction_note = (
+            "\n        Note: Keys ending in '||expense' or '||credit' encode transaction direction; return those EXACT strings as your JSON keys."
+            if use_direction_keys else ""
+        )
+
         prompt = f"""
         Categorize the following list of bank transaction merchants.
         
@@ -641,10 +1157,10 @@ def call_gemini_categorization(
         - categorization_explanation (string): A brief explanation (10 words or less) of why you chose this category.
         - flag (string): If the category was difficult to determine, provide a brief 3 to 5 word explanation. Otherwise, leave blank "".
         - suggested_filter (string): "Yes" if the transaction appears to be an internal transfer, credit card payment, ATM withdrawal, or declined/pending transaction. ALSO set to "Yes" if the transaction closely matches an item in the Personal Items Profile below or semantically relates to any of the concepts or categories listed in the Personal Filtering Keywords below (e.g. if the keyword is "Art supplies", flag any transaction purchasing art supplies). If the transaction semantically relates to any of the Personal Filtering Exclusions, then DO NOT set suggested_filter to "Yes" based on the Personal Items Profile or Personal Filtering Keywords. Do NOT set suggested_filter to 'Yes' for external income such as payroll deposits, salary/paychecks, interest income, or bank promotional bonuses—those must have suggested_filter set to 'No'. Otherwise, "No".
-        - filter_reason (string): If suggested_filter is "Yes", state why (e.g. "Credit Card Payment", "Likely Personal Item"). Otherwise, blank "".
+        - filter_reason (string): If suggested_filter is "Yes", state why (e.g. "Credit Card Payment", "Likely Personal Item"). Otherwise, blank "".{direction_note}
         
         User Semantic Concepts (Category Hints - PRIORITIZE THESE):
-        {json.dumps(category_hints) if category_hints else "[]"}
+        {json.dumps(llm_category_hints) if llm_category_hints else "[]"}
         
         Personal Items Profile (Historically excluded personal purchases):
         {json.dumps(personal_items_profile) if personal_items_profile else "[]"}
@@ -658,22 +1174,27 @@ def call_gemini_categorization(
         Merchants to categorize:
         {json.dumps(chunk)}
         """
-        
+
         max_retries = 3
         backoff_times = [2, 4, 8]
-        
-        # Start each chunk at the highest-priority model that hasn't hit a 429 quota limit
+
         current_model_idx = next(
-            (idx for idx, m in enumerate(models_to_try) if m not in rate_limited_models),
+            (m_idx for m_idx, m in enumerate(models_to_try) if m not in rate_limited_models),
             0
         )
-        
+
+        # Map normalized merchant -> list of chunk keys so we can recover if Gemini drops ||direction when unambiguous
+        norm_to_chunk_keys: dict[str, list[str]] = {}
+        for ck in chunk:
+            m_part, _ = split_merchant_cache_key(ck)
+            norm_to_chunk_keys.setdefault(m_part, []).append(ck)
+
         chunk_success = False
         while current_model_idx < len(models_to_try) and not chunk_success:
             current_model = models_to_try[current_model_idx]
             is_429 = False
             last_error = None
-            
+
             for attempt in range(max_retries):
                 try:
                     response = client.models.generate_content(
@@ -704,7 +1225,7 @@ def call_gemini_categorization(
                                 m_name = item.get("merchant") or item.get("merchant_name") or item.get("name")
                                 if m_name:
                                     raw_mappings[m_name] = item
-                    
+
                     new_mappings = {}
                     for k, v in raw_mappings.items():
                         if not isinstance(v, dict) or "category" not in v:
@@ -715,18 +1236,29 @@ def call_gemini_categorization(
                         if enforce_taxonomy and cat not in allowed_set:
                             logger.warning(f"Rejecting invalid category '{cat}' for merchant '{k}' (not in Allowed Categories).")
                             continue
-                        new_mappings[k] = v
-                        norm_k = normalize_merchant_name(k)
-                        if norm_k:
-                            new_mappings[norm_k] = v
-                    
+                        merch_part, dir_part = split_merchant_cache_key(k)
+                        norm_m = normalize_merchant_name(merch_part)
+                        entry = dict(v)
+                        entry.setdefault("source", "llm")
+                        entry.setdefault("locked", False)
+                        if dir_part:
+                            canonical_key = make_merchant_cache_key(norm_m, dir_part)
+                            new_mappings[canonical_key] = entry
+                        elif use_direction_keys and len(norm_to_chunk_keys.get(norm_m, [])) == 1:
+                            canonical_key = norm_to_chunk_keys[norm_m][0]
+                            new_mappings[canonical_key] = entry
+                        else:
+                            new_mappings[k] = entry
+                            if norm_m:
+                                new_mappings[norm_m] = entry
+
                     merchant_cache.update(new_mappings)
+                    raw_cache_on_disk.update(new_mappings)
                     try:
-                        with open(cache_path, 'w') as f:
-                            json.dump(merchant_cache, f, indent=4)
+                        _atomic_write_json(cache_path, raw_cache_on_disk)
                     except Exception as e:
                         logger.warning(f"Error writing cache: {e}")
-                    
+
                     chunk_success = True
                     break
                 except Exception as e:
@@ -736,13 +1268,13 @@ def call_gemini_categorization(
                         rate_limited_models.add(current_model)
                         logger.warning(f"Rate limited (429) on {current_model} for chunk {i}: {e}.")
                         break
-                    
+
                     if attempt < max_retries - 1:
                         logger.warning(f"Error calling Gemini for chunk {i} on {current_model}: {e}. Retrying in {backoff_times[attempt]}s...")
                         time.sleep(backoff_times[attempt])
                     else:
                         logger.error(f"Failed calling Gemini for chunk {i} on {current_model} after {max_retries} attempts: {e}")
-            
+
             if not chunk_success:
                 if current_model_idx < len(models_to_try) - 1:
                     reason = "rate limits (429)" if is_429 else f"failures/high demand on {current_model} ({last_error})"
@@ -752,15 +1284,10 @@ def call_gemini_categorization(
                     logger.error(f"Exhausted all fallback models for chunk {i}. Last error: {last_error}")
                     break
 
-    result_mapping = {}
-    for m in unique_merchants:
-        norm = original_to_normalized[m]
-        if norm in merchant_cache:
-            result_mapping[m] = merchant_cache[norm]
-        elif m in merchant_cache:
-            result_mapping[m] = merchant_cache[m]
-            
-    logger.info(f"Cache: {cache_hits} hits, {len(uncached_normalized)} new lookups, {len(unique_merchants)} total merchants")
+    result_mapping = _assemble_results()
+    logger.info(
+        f"Cache: {cache_hits} hits, {deterministic_hits} deterministic rule hits, {len(uncached_keys)} new lookups"
+    )
     return result_mapping
 
 
@@ -821,36 +1348,106 @@ def mark_paired_transfers(df: pl.DataFrame) -> pl.DataFrame:
 
 
 def format_output(df, mapping):
-    mapping_data = {
-        "Transaction Details": [],
-        "Category": [],
-        "Categorization Explanation": [],
-        "LLM Categorization Flag": [],
-        "Suggested Filter": [],
-        "Filter Reason": []
-    }
-    
-    for merchant, data in mapping.items():
-        mapping_data["Transaction Details"].append(merchant)
-        mapping_data["Category"].append(data.get("category", ""))
-        mapping_data["Categorization Explanation"].append(data.get("categorization_explanation", ""))
-        mapping_data["LLM Categorization Flag"].append(data.get("flag", ""))
-        mapping_data["Suggested Filter"].append(data.get("suggested_filter", "No"))
-        mapping_data["Filter Reason"].append(data.get("filter_reason", ""))
-        
-    if not mapping:
-        mapping_df = pl.DataFrame({
+    has_tuple_keys = any(isinstance(k, tuple) and len(k) == 2 for k in mapping.keys())
+
+    if has_tuple_keys:
+        df = df.with_columns(
+            pl.when(pl.col("Amount") < 0).then(pl.lit("expense")).otherwise(pl.lit("credit")).alias("_dir")
+        )
+        tuple_data = {
+            "Transaction Details": [],
+            "_dir": [],
+            "Category": [],
+            "Categorization Explanation": [],
+            "LLM Categorization Flag": [],
+            "Suggested Filter": [],
+            "Filter Reason": [],
+        }
+        str_data = {
+            "Transaction Details": [],
+            "Category": [],
+            "Categorization Explanation": [],
+            "LLM Categorization Flag": [],
+            "Suggested Filter": [],
+            "Filter Reason": [],
+        }
+        for key, data in mapping.items():
+            if isinstance(key, tuple) and len(key) == 2:
+                tuple_data["Transaction Details"].append(key[0])
+                tuple_data["_dir"].append(key[1])
+                tuple_data["Category"].append(data.get("category", ""))
+                tuple_data["Categorization Explanation"].append(data.get("categorization_explanation", ""))
+                tuple_data["LLM Categorization Flag"].append(data.get("flag", ""))
+                tuple_data["Suggested Filter"].append(data.get("suggested_filter", "No"))
+                tuple_data["Filter Reason"].append(data.get("filter_reason", ""))
+            elif isinstance(key, str):
+                str_data["Transaction Details"].append(key)
+                str_data["Category"].append(data.get("category", ""))
+                str_data["Categorization Explanation"].append(data.get("categorization_explanation", ""))
+                str_data["LLM Categorization Flag"].append(data.get("flag", ""))
+                str_data["Suggested Filter"].append(data.get("suggested_filter", "No"))
+                str_data["Filter Reason"].append(data.get("filter_reason", ""))
+
+        tuple_df = pl.DataFrame(tuple_data) if tuple_data["Transaction Details"] else pl.DataFrame({
             "Transaction Details": pl.Series(dtype=pl.Utf8),
+            "_dir": pl.Series(dtype=pl.Utf8),
             "Category": pl.Series(dtype=pl.Utf8),
             "Categorization Explanation": pl.Series(dtype=pl.Utf8),
             "LLM Categorization Flag": pl.Series(dtype=pl.Utf8),
             "Suggested Filter": pl.Series(dtype=pl.Utf8),
-            "Filter Reason": pl.Series(dtype=pl.Utf8)
+            "Filter Reason": pl.Series(dtype=pl.Utf8),
         })
+        df = df.join(tuple_df, on=["Transaction Details", "_dir"], how="left")
+
+        if str_data["Transaction Details"]:
+            str_df = pl.DataFrame(str_data)
+            df = df.join(str_df, on="Transaction Details", how="left", suffix="_legacy")
+            for col_name, default_val in (
+                ("Category", None),
+                ("Categorization Explanation", None),
+                ("LLM Categorization Flag", None),
+                ("Suggested Filter", "No"),
+                ("Filter Reason", ""),
+            ):
+                leg_col = f"{col_name}_legacy"
+                if leg_col in df.columns:
+                    df = df.with_columns(
+                        pl.when(pl.col(col_name).is_not_null() & (pl.col(col_name) != ""))
+                        .then(pl.col(col_name))
+                        .otherwise(pl.col(leg_col))
+                        .alias(col_name)
+                    ).drop(leg_col)
+        df = df.drop("_dir")
     else:
-        mapping_df = pl.DataFrame(mapping_data)
-    
-    df = df.join(mapping_df, on="Transaction Details", how="left")
+        mapping_data = {
+            "Transaction Details": [],
+            "Category": [],
+            "Categorization Explanation": [],
+            "LLM Categorization Flag": [],
+            "Suggested Filter": [],
+            "Filter Reason": [],
+        }
+        for merchant, data in mapping.items():
+            mapping_data["Transaction Details"].append(merchant)
+            mapping_data["Category"].append(data.get("category", ""))
+            mapping_data["Categorization Explanation"].append(data.get("categorization_explanation", ""))
+            mapping_data["LLM Categorization Flag"].append(data.get("flag", ""))
+            mapping_data["Suggested Filter"].append(data.get("suggested_filter", "No"))
+            mapping_data["Filter Reason"].append(data.get("filter_reason", ""))
+
+        if not mapping:
+            mapping_df = pl.DataFrame({
+                "Transaction Details": pl.Series(dtype=pl.Utf8),
+                "Category": pl.Series(dtype=pl.Utf8),
+                "Categorization Explanation": pl.Series(dtype=pl.Utf8),
+                "LLM Categorization Flag": pl.Series(dtype=pl.Utf8),
+                "Suggested Filter": pl.Series(dtype=pl.Utf8),
+                "Filter Reason": pl.Series(dtype=pl.Utf8),
+            })
+        else:
+            mapping_df = pl.DataFrame(mapping_data)
+
+        df = df.join(mapping_df, on="Transaction Details", how="left")
 
     null_cat_mask = pl.col("Category").is_null()
     
